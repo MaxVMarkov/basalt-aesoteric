@@ -86,6 +86,7 @@ namespace {
 constexpr uint64_t kHostPieceBytes = 2ull << 30;
 
 bool host_prop(CUmemAllocationProp& prop, size_t& g) {
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 13000
     const Fns& v = fns();
     int dev = 0, supported = 0, node = -1;
     CUdevice cu;
@@ -95,6 +96,11 @@ bool host_prop(CUmemAllocationProp& prop, size_t& g) {
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location = {CU_MEM_LOCATION_TYPE_HOST_NUMA, node < 0 ? 0 : node};
     return v.granularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && g;
+#else
+    (void) prop;
+    (void) g;
+    return false;
+#endif
 }
 }
 
@@ -105,12 +111,17 @@ uint64_t host_granularity() {
 }
 
 bool host_mappable(int dev) {
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 13000
     const Fns& v = fns();
     CUdevice cu = 0;
     int can = 0;
     return v.ok && v.device_get(&cu, dev) == CUDA_SUCCESS &&
            v.attribute(&can, CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) == CUDA_SUCCESS &&
            can != 0;
+#else
+    (void) dev;
+    return false;
+#endif
 }
 
 namespace {

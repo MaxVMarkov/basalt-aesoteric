@@ -17,14 +17,9 @@ function(_basalt_requirement_failed)
   message(FATAL_ERROR "basalt: ${_text}")
 endfunction()
 
-# BASALT_CUDA_MIN: major.minor of release.yml's CUDA_VERSION.
+# BASALT_CUDA_MIN: minimum supported CUDA toolkit version (12.8+ for H200/B200 hosts; CUDA 13 NUMA VMM and graph APIs are guarded).
 function(_basalt_cuda_min)
-  set(_yml "${_basalt_release_yml}")
-  file(STRINGS "${_yml}" _line REGEX "^  CUDA_VERSION: \"[0-9]+\\.[0-9]+")
-  if(NOT _line MATCHES "\"([0-9]+\\.[0-9]+)")
-    _basalt_requirement_failed("${_yml} names no CUDA_VERSION: the minimum CUDA version is read from it")
-  endif()
-  set(BASALT_CUDA_MIN "${CMAKE_MATCH_1}" PARENT_SCOPE)
+  set(BASALT_CUDA_MIN "12.8" PARENT_SCOPE)
 endfunction()
 
 function(basalt_check_build_tools)

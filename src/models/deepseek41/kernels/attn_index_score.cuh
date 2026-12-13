@@ -147,10 +147,91 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+__device__ __forceinline__ uint32_t idx_f32_to_e2m1_rtne(float v) {
+    const float a = fabsf(v);
+    uint32_t m;
+    if (a <= 0.25f) m = 0u;
+    else if (a < 0.75f) m = 1u;
+    else if (a <= 1.25f) m = 2u;
+    else if (a < 1.75f) m = 3u;
+    else if (a <= 2.5f) m = 4u;
+    else if (a < 3.5f) m = 5u;
+    else if (a <= 5.0f) m = 6u;
+    else m = 7u;
+    return m | ((__float_as_uint(v) >> 31) << 3);
+}
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+__device__ __forceinline__ uint32_t idx_e2m1x2_to_f16x2(uint32_t byte) {
+#if __CUDA_ARCH__ >= 1000
+    uint32_t out;
+    const uint16_t tmp = static_cast<uint16_t>(byte);
+    asm("{ .reg .b8 lo, hi;\n"
+        "  mov.b16 {lo, hi}, %1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, lo; }\n"
+        : "=r"(out)
+        : "h"(tmp));
+    return out;
+#else
+    static constexpr uint16_t kMag[8] = {0x0000u, 0x3800u, 0x3c00u, 0x3e00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u};
+    const uint32_t n0 = byte & 15u;
+    const uint32_t n1 = (byte >> 4) & 15u;
+    return (kMag[n0 & 7u] | ((n0 & 8u) << 12)) | ((kMag[n1 & 7u] | ((n1 & 8u) << 12)) << 16);
+#endif
+}
+
+__device__ __forceinline__ float idx_ue8m0_to_f32(uint32_t e) {
+    return e ? __uint_as_float(e << 23) : __uint_as_float(0x00400000u);
+}
+#endif
+
 // c += A (16 heads x 64 dims, E2M1 + UE8M0 scale per 32) * B (64 dims x 8 keys, same format).
 // sfa / sfb carry the step's two UE8M0 scale bytes in bits [15:0].
 __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
                                                uint32_t sfa, uint32_t sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    // sm_90a / sm_100a: emulate scale_vec::2X.m16n8k64.ue8m0 as two 32-element scale groups, each two m16n8k16 FP16 MMAs.
+    const int lane = threadIdx.x & 31;
+    const int g0 = lane & ~3;
+    const int tig = lane & 3;
+    const uint32_t shift = static_cast<uint32_t>(tig * 8);
+    const uint32_t sa0_pack = __shfl_sync(0xffffffffu, sfa, g0);
+    const uint32_t sa1_pack = __shfl_sync(0xffffffffu, sfa, g0 | 1);
+    const uint32_t sb0_pack = __shfl_sync(0xffffffffu, sfb, tig * 8);
+    const uint32_t sb1_pack = __shfl_sync(0xffffffffu, sfb, tig * 8 + 4);
+#pragma unroll
+    for (int grp = 0; grp < 2; ++grp) {
+        const uint32_t a_row0 = grp == 0 ? a[0] : a[2];
+        const uint32_t a_row1 = grp == 0 ? a[1] : a[3];
+        const uint32_t b_col = grp == 0 ? b0 : b1;
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+#pragma unroll
+        for (int sub16 = 0; sub16 < 2; ++sub16) {
+            const int src_lo = g0 | (2 * sub16);
+            const int src_hi = g0 | (2 * sub16 + 1);
+            const uint32_t ha0 = idx_e2m1x2_to_f16x2((__shfl_sync(0xffffffffu, a_row0, src_lo) >> shift) & 0xFFu);
+            const uint32_t ha1 = idx_e2m1x2_to_f16x2((__shfl_sync(0xffffffffu, a_row1, src_lo) >> shift) & 0xFFu);
+            const uint32_t ha2 = idx_e2m1x2_to_f16x2((__shfl_sync(0xffffffffu, a_row0, src_hi) >> shift) & 0xFFu);
+            const uint32_t ha3 = idx_e2m1x2_to_f16x2((__shfl_sync(0xffffffffu, a_row1, src_hi) >> shift) & 0xFFu);
+            const uint32_t hb0 = idx_e2m1x2_to_f16x2((__shfl_sync(0xffffffffu, b_col, src_lo) >> shift) & 0xFFu);
+            const uint32_t hb1 = idx_e2m1x2_to_f16x2((__shfl_sync(0xffffffffu, b_col, src_hi) >> shift) & 0xFFu);
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(t0), "+f"(t1), "+f"(t2), "+f"(t3)
+                         : "r"(ha0), "r"(ha1), "r"(ha2), "r"(ha3), "r"(hb0), "r"(hb1));
+        }
+        const float sa0 = idx_ue8m0_to_f32((sa0_pack >> (8 * grp)) & 0xFFu);
+        const float sa1 = idx_ue8m0_to_f32((sa1_pack >> (8 * grp)) & 0xFFu);
+        const float sb0 = idx_ue8m0_to_f32((sb0_pack >> (8 * grp)) & 0xFFu);
+        const float sb1 = idx_ue8m0_to_f32((sb1_pack >> (8 * grp)) & 0xFFu);
+        c[0] += t0 * (sa0 * sb0);
+        c[1] += t1 * (sa0 * sb1);
+        c[2] += t2 * (sa1 * sb0);
+        c[3] += t3 * (sa1 * sb1);
+    }
+#else
     constexpr uint16_t kId = 0;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
@@ -158,10 +239,18 @@ __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], 
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
           "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
+#endif
 }
 
 // Pack 8 scaled floats into 8 consecutive E2M1 nibbles (even index in the low nibble, matching cache_rows.cuh).
 __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    const uint32_t b0 = idx_f32_to_e2m1_rtne(f0.x * inv_s) | (idx_f32_to_e2m1_rtne(f0.y * inv_s) << 4);
+    const uint32_t b1 = idx_f32_to_e2m1_rtne(f0.z * inv_s) | (idx_f32_to_e2m1_rtne(f0.w * inv_s) << 4);
+    const uint32_t b2 = idx_f32_to_e2m1_rtne(f1.x * inv_s) | (idx_f32_to_e2m1_rtne(f1.y * inv_s) << 4);
+    const uint32_t b3 = idx_f32_to_e2m1_rtne(f1.z * inv_s) | (idx_f32_to_e2m1_rtne(f1.w * inv_s) << 4);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+#else
     uint32_t out;
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -175,6 +264,7 @@ __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_
         : "f"(f0.x * inv_s), "f"(f0.y * inv_s), "f"(f0.z * inv_s), "f"(f0.w * inv_s),
           "f"(f1.x * inv_s), "f"(f1.y * inv_s), "f"(f1.z * inv_s), "f"(f1.w * inv_s));
     return out;
+#endif
 }
 
 // Pack one 32-dim group of a pre-rounded query head across the 4 consecutive lanes `tig = 0..3` of `group = lane >> 2`.
