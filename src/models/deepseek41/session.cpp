@@ -56,6 +56,7 @@ void Session::free_card(int c) {
     if (eng_st_) cudaStreamDestroy(eng_st_);
     if (feat_ev_) cudaEventDestroy(feat_ev_);
     if (feat_xfer_ev_) cudaEventDestroy(feat_xfer_ev_);
+    if (c == head_ && dfly_ev_) { cudaEventDestroy(dfly_ev_); dfly_ev_ = nullptr; }
     for (cudaEvent_t e : row_ev_)
         if (e) cudaEventDestroy(e);
     if (row_st_) cudaStreamDestroy(row_st_);
@@ -170,6 +171,14 @@ bool Session::init_card(int card, std::string& err) {
     if (!ops_) return false;
     if (logits_b) logits_ = (float*) ops_->fixed_extra();
     if (dfeat_b) dfeat_ = (float*) ((uint8_t*) ops_->fixed_extra() + logits_b);
+    if (dfly_ && card == head_) {
+        if (!ops_->enable_dfly_tap(dfly_->config().target_index_layers, err)) return false;
+        if (!buf(dfly_hid_, (size_t) W * n) ||
+            cudaEventCreateWithFlags(&dfly_ev_, cudaEventDisableTiming) != cudaSuccess) {
+            err = "out of device memory for DFly2 hidden tap";
+            return false;
+        }
+    }
     const EngramInfo& en = m_.pack().engram;
     const size_t cols = (size_t) en.hash.n_cols() * 256;
     // the card's window rows, made by the first session on it
@@ -256,7 +265,26 @@ bool Session::init_card(int card, std::string& err) {
 // The shared drafter, once, on its card (where its stages read the target rows): the split's own choice from the
 // model, or the device --drafter-device names when it gives one.
 bool Session::init_drafter(std::string& err) {
-    if (!m_.tiers().draft || m_.pack().dspark.empty()) return true;
+    if (!m_.tiers().draft) return true;
+    if (!m_.tiers().dfly_model.empty()) {
+        drafter_card_ = head_;
+        drafter_dev_ = m_.card_device(head_);
+        core::OnDevice here(drafter_dev_);
+        dfly_ = m_.shared_dfly().lock();
+        if (!dfly_) {
+            dfly_ = DflyDrafter::create(m_, m_.tiers().dfly_model, drafter_dev_, err);
+            if (!dfly_) return false;
+            m_.shared_dfly() = dfly_;
+            const DflyConfig& c = dfly_->config();
+            basalt::log::info("basalt deepseek41",
+                              "DFly2 drafter on GPU %d: %.2f GiB, %d layers (target KV/index %d..%d), windows of at most %d tokens (--spec 0: off)",
+                              drafter_dev_, (double) dfly_->device_bytes() / (1ull << 30), c.n_layers,
+                              c.target_kv_layers.front(), c.target_kv_layers.back(),
+                              std::min(max_window(), kDflyBlock));
+        }
+        return true;
+    }
+    if (m_.pack().dspark.empty()) return true;
     if (m_.tiers().drafter_device >= 0) {
         drafter_dev_ = m_.tiers().drafter_device;
         drafter_card_ = split_ && drafter_dev_ == cs_[(size_t) 1].dev   ? 1

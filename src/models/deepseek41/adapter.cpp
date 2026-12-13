@@ -14,6 +14,7 @@
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/dfly_meta.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/meta.hpp"
 #include "models/deepseek41/model.hpp"
@@ -84,9 +85,15 @@ public:
 
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
-        if (row.id != model::Flag::draft_experts) return false;
-        o.draft_experts = (int) value.number;
-        return true;
+        if (row.id == model::Flag::draft_experts) {
+            o.draft_experts = (int) value.number;
+            return true;
+        }
+        if (row.id == model::Flag::dfly_model || row.id == model::Flag::dfly2_model) {
+            o.dfly_model = value.text;
+            return true;
+        }
+        return false;
     }
 
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp16"}}; }
@@ -108,16 +115,26 @@ public:
         core::ModelFile file;
         std::string err;
         const bool opened = !o.model.empty() && file.open(o.model, err, true);
-        const bool drafter = opened && file.find("dspark/gguf") != nullptr;
-        // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
+        const bool has_dfly = !o.dfly_model.empty();
+        if (has_dfly) {
+            DflyCheckpoint ck;
+            std::string derr;
+            if (!parse_dfly_checkpoint(o.dfly_model, ck, derr)) {
+                basalt::log::error("basalt deepseek41", "--dfly-model %s: %s", o.dfly_model.c_str(), derr.c_str());
+                return 2;
+            }
+        }
+        const bool drafter = has_dfly || (opened && file.find("dspark/gguf") != nullptr);
+        // the pack's drafter (or --dfly-model) offers a whole block unless --spec caps it;
         // a token file drafts in its place
         if (!o.spec_given) {
-            o.spec = drafter ? (o.suffix_draft > 0 ? kMaxT : kDsparkBlock + 1) : (o.suffix_draft > 0 ? kMaxT : 0);
+            const int blk = has_dfly ? kDflyBlock : (kDsparkBlock + 1);
+            o.spec = drafter ? (o.suffix_draft > 0 ? kMaxT : blk) : (o.suffix_draft > 0 ? kMaxT : 0);
             if (opened && !drafter)
                 basalt::log::info("basalt deepseek41", "no dspark/gguf section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }
         if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
-            basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspark/gguf section", o.spec);
+            basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspark/gguf section and no --dfly-model", o.spec);
             o.spec = 0;
         }
         const bool meta = opened && file.load_meta(err);

@@ -159,6 +159,14 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         for (int i = 0; i < n_segs; ++i) {
             if (i > 0) index_seg(i);
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
+            if (seg[i]->dfly_sel_) {
+                for (size_t s = 0; s < seg[i]->dfly_idx_layers_.size(); ++s) {
+                    if (seg[i]->dfly_idx_layers_[s] == il) {
+                        cudaMemcpyAsync(seg[i]->dfly_sel_ + s * (size_t) kMaxT * kTopK, ia.out_ids,
+                                        (size_t) nr[i] * kTopK * sizeof(int32_t), cudaMemcpyDeviceToDevice, br_[1]);
+                    }
+                }
+            }
         }
     }
     q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
