@@ -236,11 +236,15 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
         def _extract_cache_controls(self, req: dict) -> tuple[str | None, bool]:
-            """Strip strata_cache_scope from req (and extra_body) before logging/monitoring and parse
-            prompt_cache_retention. Never includes any scope value in error messages."""
+            """Strip internal cache keys and strata_cache_scope from req (and extra_body) before logging/monitoring
+            and parse prompt_cache_retention. Never includes any scope value in error messages."""
+            req.pop(CACHE_SCOPE_KEY, None)
+            req.pop(CACHE_NO_STORE_KEY, None)
             raw_scope = req.pop(CACHE_SCOPE_FIELD, None)
             extra = req.get("extra_body")
             if isinstance(extra, dict):
+                extra.pop(CACHE_SCOPE_KEY, None)
+                extra.pop(CACHE_NO_STORE_KEY, None)
                 extra_scope = extra.pop(CACHE_SCOPE_FIELD, None)
                 if raw_scope is None:
                     raw_scope = extra_scope

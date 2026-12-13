@@ -142,7 +142,7 @@ class ServicePrompt:
         if not state.startswith("on"):
             _refuse_images("this server cannot read video: " + state[4:].strip())
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None, *, no_cache: bool = False):
         """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.
         `force` (frontend.forced_call): the opening of the call the reply must make.  Without thinking it ends the
         prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
@@ -150,7 +150,8 @@ class ServicePrompt:
         self.embeddings.path = None
         kwargs = self.thinking_kwargs(kwargs)
         try:
-            return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
+            return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources,
+                                 no_cache=no_cache)
         except BaseException:
             if self.embeddings.path:
                 Path(self.embeddings.path).unlink(missing_ok=True)
@@ -185,7 +186,7 @@ class ServicePrompt:
         if not all(images):
             _refuse_images(IMAGE_USAGE)
 
-    def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
+    def _prepare(self, messages, tools, kwargs, max_new, force, image_access, *, no_cache: bool = False):
         media = media_of(messages)
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
@@ -197,7 +198,7 @@ class ServicePrompt:
             return self._prepare_text(messages, tools, kwargs, max_new, force)
         results, spliced = [], None
         if media:
-            results = self._encode_media(media, images, videos, image_access)
+            results = self._encode_media(media, images, videos, image_access, no_cache=no_cache)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
         ids = self.encode_prompt(messages, tools, kwargs, spliced)

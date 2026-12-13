@@ -692,18 +692,24 @@ def env_disable_vision_cache() -> bool:
 
 
 def effective_cache_ttl_seconds(a, engine_words=()) -> int:
-    """Resolved KV prefix cache TTL in seconds (CLI/config > env > engine flag > 0)."""
+    """Resolved KV prefix cache TTL in seconds. When engine_words is non-empty, read --conversation-cache-ttl-s
+    from it first (parse_settings already resolved CLI > config > env precedence); otherwise fall back to
+    a.cache_ttl_seconds / env_cache_ttl_seconds() / 0."""
+    words = list(engine_words)
+    if words:
+        raw = flag_value(words, "--conversation-cache-ttl-s")
+        if raw is not None:
+            try:
+                return max(0, int(raw))
+            except ValueError:
+                return 0
     val = getattr(a, "cache_ttl_seconds", None)
     if isinstance(val, int) and not isinstance(val, bool):
         return val
     env_ttl = env_cache_ttl_seconds()
     if env_ttl is not None:
         return env_ttl
-    raw = flag_value(list(engine_words), "--conversation-cache-ttl-s")
-    try:
-        return max(0, int(raw)) if raw is not None else 0
-    except ValueError:
-        return 0
+    return 0
 
 
 def effective_disable_vision_cache(a) -> bool:

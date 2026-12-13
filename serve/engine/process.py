@@ -75,8 +75,8 @@ from serve.engine.slots import AdmissionQueue
 from serve.prompt import REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
-from serve.engine.process_lines import (AUTO_FLAGS, conversation_facts, engine_line, frame_pipes, info_facts,
-                                        info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags, stamped_writer)
+from serve.engine.process_lines import (AUTO_FLAGS, check_cache_scope, conversation_facts, engine_line, frame_pipes,
+                                        info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags, stamped_writer)
 from serve.engine.process_lines import request_err  # noqa: F401
 from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
@@ -809,7 +809,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         sf_mode = sampling.get("script_filter")
         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk") else ""
         scope = sampling.get(CACHE_SCOPE_KEY)
-        sck = f" scope={scope}" if isinstance(scope, str) and scope else ""
+        sck = f" scope={check_cache_scope(scope)}" if scope is not None and scope != "" else ""
         nsk = " no_store=1" if sampling.get(CACHE_NO_STORE_KEY) else ""
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + sfk + sck + nsk + logprobs_key(sampling.get(LOGPROBS_KEY))
