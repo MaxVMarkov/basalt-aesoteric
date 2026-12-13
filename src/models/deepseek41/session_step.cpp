@@ -230,6 +230,7 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
 
 bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
     err_.clear();
+    clear_kv_pool_short();
     bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
     if (ok && drafter_) {
         feat_pos0_ = pos;

@@ -92,6 +92,8 @@ public:
     }
     /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
     virtual bool kv_pool_short() const { return false; }
+    /// Clears any stale kv_pool_short flag before a new multi-card operation.
+    virtual void clear_kv_pool_short() {}
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).
     virtual void trim_positions() {}

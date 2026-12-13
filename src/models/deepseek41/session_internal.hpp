@@ -256,6 +256,10 @@ private:
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
+    void clear_kv_pool_short() {
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]) op_[(size_t) c]->clear_kv_pool_short();
+    }
     bool any_kv_pool_short() const {
         for (int c = 0; c < nc_; ++c)
             if (op_[(size_t) c] && op_[(size_t) c]->kv_pool_short()) return true;

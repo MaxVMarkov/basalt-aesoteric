@@ -238,6 +238,7 @@ public:
     bool graph_capable() const override { return true; }
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool kv_pool_short() const override { return pool_short_; }
+    void clear_kv_pool_short() override { pool_short_ = false; }
 
     void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
     void trim_to(int64_t keep) override;
