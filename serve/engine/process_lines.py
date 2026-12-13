@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 import threading
 import time
 
@@ -11,6 +12,15 @@ from serve.prompt import kv_room_error
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT
 from serve.engine.progress import server_line
+
+_CACHE_SCOPE_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def check_cache_scope(scope) -> str:
+    """Validate a hashed cache scope token before writing it to the engine stdin protocol."""
+    if not isinstance(scope, str) or _CACHE_SCOPE_RE.fullmatch(scope) is None:
+        raise ValueError("invalid internal cache scope token")
+    return scope
 
 
 def conversation_facts(line: str) -> dict:

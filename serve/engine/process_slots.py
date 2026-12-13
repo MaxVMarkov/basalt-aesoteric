@@ -7,7 +7,7 @@ import time
 
 from serve.engine.errors import EngineDied, EngineError
 from serve.prompt import PromptText
-from serve.engine.process_lines import request_err
+from serve.engine.process_lines import check_cache_scope, request_err
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
@@ -326,7 +326,10 @@ class EngineSlots:
     def _meet(self, handle: int, born: int, scope: str | None = None) -> tuple[list[int], set[int]]:
         """The tokens each slot covers and the slots whose latest turn this prompt keeps. The caller holds the
         control lines. The engine's counts of what each idle slot holds also correct ours."""
-        self._send(f"PMATCH {handle} scope={scope}" if scope else f"PMATCH {handle}")
+        if scope is not None and scope != "":
+            self._send(f"PMATCH {handle} scope={check_cache_scope(scope)}")
+        else:
+            self._send(f"PMATCH {handle}")
         line = self._drain_control("PMATCH", born=born)
         if line is None:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")

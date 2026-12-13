@@ -176,10 +176,17 @@ class TestConfigFlags(unittest.TestCase):
             self.assertIn("--conversation-cache-ttl-s", fw2)
             self.assertEqual(fw2[fw2.index("--conversation-cache-ttl-s") + 1], "90")
 
-            # CLI overrides env
+            # CLI --cache-ttl-seconds overrides env
             a3, _, fw3, cw3 = parse_settings(ap, ["--cache-ttl-seconds", "30"])
             self.assertEqual(effective_cache_ttl_seconds(a3, fw3 + cw3), 30)
             self.assertEqual(cw3[cw3.index("--conversation-cache-ttl-s") + 1], "30")
+
+            # CLI --conversation-cache-ttl-s overrides BASALT_PREFIX_CACHE_TTL_SECONDS
+            os.environ["BASALT_PREFIX_CACHE_TTL_SECONDS"] = "120"
+            a4, _, fw4, cw4 = parse_settings(ap, ["--conversation-cache-ttl-s", "600"])
+            self.assertIsNone(a4.cache_ttl_seconds)
+            self.assertEqual(effective_cache_ttl_seconds(a4, fw4 + cw4), 600)
+            self.assertEqual(effective_cache_ttl_seconds(a4, []), 120)
         finally:
             if prev is not None:
                 os.environ["BASALT_PREFIX_CACHE_TTL_SECONDS"] = prev
@@ -245,9 +252,10 @@ class TestProcessEngineScopeAndSlots(unittest.TestCase):
         eng._send = sent.append
         eng.alive = lambda: True
 
+        valid_scope = "a" * 32
         eng.lines.put("PMATCH 7 500:500:turn 0:0\n")
-        meet, turns = eng._meet(7, 1, scope="aaaa1111")
-        self.assertEqual(sent[-1], "PMATCH 7 scope=aaaa1111")
+        meet, turns = eng._meet(7, 1, scope=valid_scope)
+        self.assertEqual(sent[-1], f"PMATCH 7 scope={valid_scope}")
         self.assertEqual(meet, [500, 0])
         self.assertEqual(turns, {0})
 
@@ -256,6 +264,31 @@ class TestProcessEngineScopeAndSlots(unittest.TestCase):
         self.assertEqual(sent[-1], "PMATCH 8")
         self.assertEqual(meet2, [0, 0])
         self.assertEqual(turns2, set())
+
+    def test_malformed_scope_rejected_by_sampling_keys_and_meet(self):
+        eng = self._bare_engine(2)
+        sent: list[str] = []
+        eng._send = sent.append
+        eng.alive = lambda: True
+
+        bad_scopes = [
+            "deadbeef\nQUIT",
+            "a" * 32 + "\n",
+            "a" * 31,
+            "a" * 33,
+            "A" * 32,
+            "g" * 32,
+            " " * 32,
+            "0123456789abcdef 0123456789abcde",
+            "0123456789abcdef\r0123456789abcde",
+            12345,
+        ]
+        for bad in bad_scopes:
+            with self.assertRaises(ValueError, msg=f"sampling_keys accepted {bad!r}"):
+                ProcessEngine.sampling_keys({CACHE_SCOPE_KEY: bad})
+            with self.assertRaises(ValueError, msg=f"_meet accepted {bad!r}"):
+                eng._meet(9, 1, scope=bad)
+        self.assertEqual(sent, [])
 
     def test_pick_slot_isolates_scopes_and_no_store(self):
         eng = self._bare_engine(3)
@@ -589,6 +622,110 @@ class TestEndToEndMultiTenantHTTP(unittest.TestCase):
         })
         self.assertEqual(st_cmp, 200)
         self.assertIn("cached_tokens", cmp_body["usage"]["prompt_tokens_details"])
+
+    def test_client_supplied_internal_cache_keys_stripped(self):
+        victim_scope = "tool:victim-tenant"
+        victim_hash = hash_cache_scope(victim_scope)
+        shared_prefix = "Confidential tenant prefix " * 20
+
+        # Victim warms the cache under its real scope
+        st, _ = _http_json(f"{self.base}/v1/chat/completions", "POST", {
+            "model": "test-qwen",
+            "messages": [{"role": "user", "content": shared_prefix + "v1"}],
+            "max_tokens": 4,
+            CACHE_SCOPE_FIELD: victim_scope,
+        })
+        self.assertEqual(st, 200)
+
+        # Attacker 1 attempts to spoof victim's scope hash and inject protocol tokens via _basalt_cache_scope
+        # and _basalt_cache_no_store (top-level and inside extra_body). Both must be stripped -> cache miss
+        # against victim, and neither internal key appears in engine sampling.
+        st_a1, body_a1 = _http_json(f"{self.base}/v1/chat/completions", "POST", {
+            "model": "test-qwen",
+            "messages": [{"role": "user", "content": shared_prefix + "a1"}],
+            "max_tokens": 4,
+            CACHE_SCOPE_KEY: "deadbeef\nQUIT",
+            CACHE_NO_STORE_KEY: True,
+            "extra_body": {CACHE_SCOPE_KEY: victim_hash, CACHE_NO_STORE_KEY: True},
+        })
+        self.assertEqual(st_a1, 200)
+        self.assertEqual(body_a1["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+        seen_a1 = self.engine.seen_sampling[-1]
+        self.assertNotIn(CACHE_SCOPE_KEY, seen_a1)
+        self.assertNotIn(CACHE_NO_STORE_KEY, seen_a1)
+
+        # Attacker 2 sends its own strata_cache_scope while also trying to spoof victim_hash via _basalt_cache_scope
+        attacker_scope = "tool:attacker-tenant"
+        st_a2, body_a2 = _http_json(f"{self.base}/v1/chat/completions", "POST", {
+            "model": "test-qwen",
+            "messages": [{"role": "user", "content": shared_prefix + "a2"}],
+            "max_tokens": 4,
+            CACHE_SCOPE_FIELD: attacker_scope,
+            CACHE_SCOPE_KEY: victim_hash,
+        })
+        self.assertEqual(st_a2, 200)
+        self.assertEqual(body_a2["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+        seen_a2 = self.engine.seen_sampling[-1]
+        self.assertEqual(seen_a2.get(CACHE_SCOPE_KEY), hash_cache_scope(attacker_scope))
+        self.assertNotIn(CACHE_NO_STORE_KEY, seen_a2)
+
+        # Raw /v1/completions route: victim warms raw prefix, attacker attempts injection & scope spoofing
+        raw_prefix = "Raw confidential completion prefix " * 20
+        st_vr, _ = _http_json(f"{self.base}/v1/completions", "POST", {
+            "model": "test-qwen",
+            "prompt": raw_prefix + "v1",
+            "max_tokens": 4,
+            CACHE_SCOPE_FIELD: victim_scope,
+        })
+        self.assertEqual(st_vr, 200)
+        st_raw, body_raw = _http_json(f"{self.base}/v1/completions", "POST", {
+            "model": "test-qwen",
+            "prompt": raw_prefix + "raw",
+            "max_tokens": 4,
+            CACHE_SCOPE_KEY: "deadbeef\nQUIT",
+            CACHE_NO_STORE_KEY: True,
+            "extra_body": {CACHE_SCOPE_KEY: victim_hash, CACHE_NO_STORE_KEY: True},
+        })
+        self.assertEqual(st_raw, 200)
+        self.assertEqual(body_raw["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+        seen_raw = self.engine.seen_sampling[-1]
+        self.assertNotIn(CACHE_SCOPE_KEY, seen_raw)
+        self.assertNotIn(CACHE_NO_STORE_KEY, seen_raw)
+
+    def test_no_store_bypasses_vision_cache(self):
+        png_url = "data:image/png;base64," + base64.b64encode(_make_1x1_png()).decode("ascii")
+        mm_messages = [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": png_url}},
+                {"type": "text", "text": "Describe this sensitive image."},
+            ],
+        }]
+        observed_no_cache: list[bool] = []
+        orig_encode_media = self.svc._encode_media
+
+        def spy_encode_media(*args, no_cache: bool = False, **kwargs):
+            observed_no_cache.append(no_cache)
+            return orig_encode_media(*args, no_cache=no_cache, **kwargs)
+
+        self.svc._encode_media = spy_encode_media
+        try:
+            self.assertFalse(self.svc.disable_vision_cache)
+            st, _ = _http_json(f"{self.base}/v1/chat/completions", "POST", {
+                "model": "test-qwen",
+                "messages": mm_messages,
+                "max_tokens": 4,
+                "prompt_cache_retention": "none",
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(observed_no_cache, [True])
+            self.assertEqual(self.vision.cache, {})
+            self.assertEqual(self.vision.raw_keys, {})
+            self.assertEqual(self.vision._verified_blobs, {})
+            self.assertEqual(self.vision._media_handles, {})
+            self.assertEqual(list(self.vision.dir.iterdir()), [])
+        finally:
+            self.svc._encode_media = orig_encode_media
 
 
 if __name__ == "__main__":
