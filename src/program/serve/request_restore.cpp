@@ -298,6 +298,9 @@ Flow Request::restore() {
         }
     }
     if (from_disk) {
+        // The read is part of the restore: the `CONV restored_ms` figure, and the server's restore seconds, start here
+        // rather than after the file has been read, or a restore from disk looks as quick as one from RAM.
+        restore_t0 = Clock::now();
         uint64_t need = runtime_.disk.load_bytes(on_disk);
         // the image is held only until its cells are on the card: the RAM guard's floor, as for a park to disk. The same
         // floor admits the read that leaves the K/V in its files, which holds less still.
@@ -385,7 +388,7 @@ Flow Request::restore() {
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         incoming->scope == runtime_.live_scope &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens,
-                                           req_scope);
+                                           runtime_.live_scope, incoming->scope, runtime_.o.conversation_cache_ttl_s);
     // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
     if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
@@ -459,7 +462,8 @@ Flow Request::restore() {
         }
     }
     runtime_.park_keep = -1;
-    restore_t0 = Clock::now();
+    // already set when a disk tier was read: that read is part of what the restore's time covers
+    if (restore_t0.time_since_epoch().count() == 0) restore_t0 = Clock::now();
     if (incoming) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }

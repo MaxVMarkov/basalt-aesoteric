@@ -7,11 +7,11 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
+#include "basalt/platform/file.hpp"
 #include "models/deepseek41/dfly_kernels.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/model.hpp"
@@ -36,6 +36,7 @@ constexpr int kFF = 2304;
 constexpr int kUsed = 3;
 constexpr int kCtxKeys = kTopK + kWindow;               // 640
 constexpr int kFullKeys = kCtxKeys + kDflyBlock;        // 646
+static_assert(kDflyDrafts <= kDsparkBlock);
 
 struct LayerWeights {
     void *wq_a = nullptr, *wq_b = nullptr, *wkv = nullptr, *wo_a = nullptr, *wo_b = nullptr;
@@ -67,7 +68,7 @@ struct ExpertJob {
 };
 
 bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n) {
-    if (std::fseek(f, (long) off, SEEK_SET) != 0) return false;
+    if (platform::fseek64(f, (int64_t) off, SEEK_SET) != 0) return false;
     return std::fread(dst, 1, n, f) == n;
 }
 
@@ -108,7 +109,7 @@ struct DflyDrafter::Impl {
     float *hc_g = nullptr, *hc_u = nullptr, *hc_h = nullptr, *hc_mlp_delta = nullptr, *hc_attn_delta = nullptr,
           *hc_gate_val = nullptr, *corrected = nullptr, *logits = nullptr;
     void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr,
-         *vhead_scratch = nullptr, *top1_ws = nullptr, *sample_ws = nullptr;
+         *top1_ws = nullptr, *sample_ws = nullptr;
     int32_t *ids = nullptr, *dpos = nullptr, *d_pick = nullptr, *d_q_ids = nullptr;
     float *d_conf = nullptr, *d_q_p = nullptr;
     DsparkDrawMeta* d_draw_meta = nullptr;
@@ -173,6 +174,16 @@ struct DflyDrafter::Impl {
         DflyCheckpoint ck;
         if (!parse_dfly_checkpoint(dir, ck, err)) return false;
         if (!dfly_validate_with_geometry(ck.cfg, main.geo(), err)) return false;
+        const int head_card = main.head_card();
+        for (int l = 0; l < ck.cfg.n_layers; ++l) {
+            const int kv_l = ck.cfg.target_kv_layers[(size_t) l];
+            const int idx_l = ck.cfg.target_index_layers[(size_t) l];
+            if (main.card_of(kv_l) != head_card || main.card_of(idx_l) != head_card) {
+                err = "dfly: target KV/index layers (" + std::to_string(kv_l) + "/" + std::to_string(idx_l) +
+                      ") must reside on the head card (adjust --gpu-share or disable --dfly-model)";
+                return false;
+            }
+        }
         cfg = ck.cfg;
 
         core::LoadPlan* reads = main.planning();
@@ -315,7 +326,7 @@ struct DflyDrafter::Impl {
                         if (f) std::fclose(f);
                 };
                 for (size_t i = 0; i < shards->size(); ++i) {
-                    fps[i] = std::fopen((*shards)[i].c_str(), "rb");
+                    fps[i] = platform::open_file_utf8((*shards)[i], "rb");
                     if (!fps[i]) {
                         std::lock_guard<std::mutex> lk(err_mu);
                         if (!failed.exchange(true)) aerr = "dfly: cannot open shard " + (*shards)[i];
@@ -441,7 +452,6 @@ struct DflyDrafter::Impl {
              alloc(&xq2, std::max<size_t>(q_path_scratch_bytes(R), attn_out_scratch_bytes(1))) &&
              alloc(&sh_q1, kernels::native_q8_1_bytes(kN, R)) && alloc(&sh_q2, sh_q2_bytes) &&
              alloc(&moe_hq, kernels::native_q8_1_bytes(R * kUsed * kFF, 1)) &&
-             alloc(&vhead_scratch, kernels::q6k_vhead_scratch_bytes()) &&
              alloc(&top1_ws, dfly_top1_conf_workspace_bytes()) &&
              alloc(&sample_ws, dspark_sample_workspace_bytes());
         if (!ok) {
@@ -518,14 +528,9 @@ struct DflyDrafter::Impl {
         // corrected = z[slot] + mlp_delta + attn_delta
         dfly_add_three(z_slot, hc_mlp_delta, hc_attn_delta, kN, corrected, st);
 
-        // Shared target LM head
+        // Shared target LM head (exact native_mmvq, matching upstream c6fb553ee)
         kernels::native_quantize_q8_1(corrected, sh_q1, kN, 1, st);
-        const void* vp = main.head_vproxy();
-        if (vp && vhead_scratch && head_type == 14 && kernels::q6k_vhead_supported(kN, V, 1)) {
-            kernels::q6k_vhead(vp, head_ptr, sh_q1, logits, kN, V, 1, vhead_scratch, st);
-        } else {
-            kernels::native_mmvq(head_type, head_ptr, sh_q1, logits, kN, V, 1, st);
-        }
+        kernels::native_mmvq(head_type, head_ptr, sh_q1, logits, kN, V, 1, st);
 
         const int j = slot - 1;
         if (block_drawn) {
