@@ -29,6 +29,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     staged_ = false;
     last_drawn_.drawn = false;
     if (drafter_) drafter_->forget_from(dwin_, pos);
+    invalidate_dfly_tap();
     return {};
 }
 
@@ -139,6 +140,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     last_drawn_.drawn = false;
     has_sampling_ = false;
     if (drafter_) drafter_->reset(dwin_);
+    invalidate_dfly_tap();
     return {};
 }
 
@@ -162,6 +164,7 @@ void Session::kv_trim(int64_t positions) {
         staged_ = false;
         last_drawn_.drawn = false;
         if (drafter_) drafter_->forget_from(dwin_, keep);
+        invalidate_dfly_tap();
     }
 }
 

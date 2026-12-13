@@ -24,6 +24,7 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/dfly.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/layer_ops.hpp"
@@ -234,7 +235,7 @@ protected:
     cudaStream_t batch_stream() const override { return stream_on(head_); }
     bool batch_captured() const override { return false; }
     bool batch_stage0_capable() const override {
-        return split_ && (!drafter_ || drafter_card_ == 0) && cs_[0].dev != cs_[(size_t) head_].dev;
+        return split_ && !dfly_ && (!drafter_ || drafter_card_ == 0) && cs_[0].dev != cs_[(size_t) head_].dev;
     }
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
@@ -461,8 +462,20 @@ private:
     float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
     bool fused_ = false;
     void* q8_ = nullptr;
+    void invalidate_dfly_tap() {
+        dfly_tap_pos0_ = -1;
+        dfly_tap_n_ = 0;
+        dfly_pending_ = false;
+    }
+
     // the drafter and the main model's side of its feature hand-off
     std::shared_ptr<DsparkDrafter> drafter_;
+    std::shared_ptr<DflyDrafter> dfly_;
+    float* dfly_hid_ = nullptr;          // [kMaxWindow][n_embd] post-output_norm hidden tap on head_ card
+    cudaEvent_t dfly_ev_ = nullptr;      // head_ stream event signaling dfly_hid_ and dfly_sel_ ready
+    int64_t dfly_tap_pos0_ = -1;
+    int dfly_tap_n_ = 0;
+    bool dfly_pending_ = false;
     int dwin_ = 0;               // this session's window in the drafter
     DsparkDraft held_;           // the drafts of a draft_batch, which draft_end returns
     DsparkDraft last_drawn_{};   // last completed draft block (token + proposal distribution for drawn_drafts)

@@ -176,6 +176,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
         whole_from_ = 0;
         for (int c = 0; c < c_end; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
+        invalidate_dfly_tap();
     }
     {
         // the driver waits for the batch stream only, the head card's: with a split the first card's staged rows
@@ -361,6 +362,17 @@ bool Session::batch_layers(const model::BatchView& v) {
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+    for (int i = 0; i < v.n; ++i) {
+        Session* s = static_cast<Session*>(v.ss[i]);
+        if (s->dfly_ && s->dfly_hid_) {
+            const int nr = v.w.segs[(size_t) i].rows;
+            const size_t r0 = (size_t) v.w.segs[(size_t) i].row0;
+            DS_CUDA(cudaMemcpyAsync(s->dfly_hid_, normed_ + r0 * n, (size_t) nr * n * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream_));
+            s->dfly_tap_pos0_ = v.reqs[i].pos;
+            s->dfly_tap_n_ = nr;
+        }
+    }
     dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     return true;   // the leader stays on the head card, where its take and draw are served from
@@ -389,6 +401,17 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+    for (int i = 0; i < v.n; ++i) {
+        Session* s = static_cast<Session*>(v.ss[i]);
+        if (s->dfly_ && s->dfly_hid_) {
+            const int nr = v.w.segs[(size_t) i].rows;
+            const size_t r0 = (size_t) v.w.segs[(size_t) i].row0;
+            DS_CUDA(cudaMemcpyAsync(s->dfly_hid_, normed_ + r0 * n, (size_t) nr * n * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream_));
+            s->dfly_tap_pos0_ = v.reqs[i].pos;
+            s->dfly_tap_n_ = nr;
+        }
+    }
     dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
     op_[(size_t) head_]->end_window();
     return true;   // the leader stays on the head card, where its take and draw are served from

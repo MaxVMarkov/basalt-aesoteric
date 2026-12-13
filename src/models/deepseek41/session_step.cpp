@@ -263,6 +263,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         whole_from_ = 0;
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
+        invalidate_dfly_tap();
     }
     {
         std::string se;
@@ -409,6 +410,11 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     dump("hc_out", -1, pos, cur_, n * sizeof(float));
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
     dump("result_norm", -1, pos, normed_, n * sizeof(float));
+    if (dfly_ && dfly_hid_) {
+        DS_CUDA(cudaMemcpyAsync(dfly_hid_, normed_, (size_t) T * n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        dfly_tap_pos0_ = pos;
+        dfly_tap_n_ = T;
+    }
     const DevTensor* head = m_.tensor("output.weight");
     dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }

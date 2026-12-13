@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 c396d91b76b0d64bd2d1665ea5a431994474d5530cbfdf88d8f081a502a04e7c
+// table sha256 23d30d8c91046e7a57ba4ecdc935aa26edb58be428f3f449e469955d9fe7af3c
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -30,6 +30,8 @@ BASALT_FLAG(conversation_cache_ttl_s, "--conversation-cache-ttl-s", CountI32, tr
 BASALT_FLAG(cvec_dir, "--cvec-dir", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(cvec_mode, "--cvec-mode", Choice, false, false, 0x1, 0x0, 0, "project|add", "--cvec-mode: add or project, got '{value}'", "basalt")
 BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(dfly_model, "--dfly-model", String, false, false, 0x2, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(dfly2_model, "--dfly2-model", String, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_batch_check, "--diag-batch-check", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_drafter_gpu, "--diag-drafter-gpu", Int, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_dump, "--diag-dump", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
