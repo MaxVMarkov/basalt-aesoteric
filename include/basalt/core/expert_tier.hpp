@@ -389,6 +389,8 @@ public:
     int64_t gpu_slots() const;
     /// The bytes of the pinned RAM tier's places, every layer's.
     uint64_t ram_bytes() const;
+    /// The bytes currently allocated for non-evicting PCIe fetch scratch (0 when off or all experts stay on-device).
+    uint64_t fetch_scratch_bytes() const { return (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_; }
 
     /// The lossy routing flags (ExpertTierSpec::route_*) this tier applies: 0 when off, or when every expert is held by a
     /// GPU (attach switches them off then, as nothing would be skipped and a bonus for every expert changes a biased choice).
@@ -535,6 +537,10 @@ private:
     /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap,
                              bool allow_weighted = true) const;
+    /// Total 256B-aligned VRAM bytes for the hottest `per_layer` permanent home experts per layer under exact per-expert sizing.
+    uint64_t compact_home_bytes(int64_t per_layer) const;
+    /// Maximum permanent home experts per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under exact per-expert sizing.
+    int64_t fit_home_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
     /// Plans a multi-class slot split for `N` ext_ slots of a v8 mixed-rate layer (over the experts beyond homes_.main).
     void plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& out) const;
     /// Total 256B-aligned VRAM bytes of a multi-class ext_ arena with `ext_per_layer` slots per layer (plus kReadPast).

@@ -22,7 +22,7 @@ namespace {
 #define STQ_PAIR_RATES(X) X(24) X(26) X(28) X(30) X(32) X(34) X(36) X(38) X(40) X(42) \
                           X(44) X(46) X(48) X(50) X(52) X(54) X(56) X(58) X(60) X(62) X(64)
 
-// a band's warps: five where the input's 128-value blocks split evenly over them, else eight
+// a band's warps: pick a divisor of the input's 128-value blocks (4, 5, or 6), else eight
 template<int NWARP>
 void launch_rows_w(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     switch (k2) {
@@ -46,6 +46,7 @@ void launch_pair_rows_w(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     const int nb = a.n_in / kHad;
     if (nb % 5 == 0) launch_rows_w<5>(k2, grid, s, a);
+    else if (nb % 6 == 0) launch_rows_w<6>(k2, grid, s, a);
     else launch_rows_w<8>(k2, grid, s, a);
 }
 
@@ -53,6 +54,7 @@ void launch_pair_rows(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     const int nb = a.n_in / kHad;
     if (nb % 4 == 0) launch_pair_rows_w<4>(n, grid, s, a);
     else if (nb % 5 == 0) launch_pair_rows_w<5>(n, grid, s, a);
+    else if (nb % 6 == 0) launch_pair_rows_w<6>(n, grid, s, a);
     else launch_pair_rows_w<8>(n, grid, s, a);
 }
 
@@ -102,6 +104,7 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
     const int nb = n_in / kHad;
     if (nb % 4 == 0) launch_pair_v8_w<4>(grid, s, a, use_band_pair);
     else if (nb % 5 == 0) launch_pair_v8_w<5>(grid, s, a, use_band_pair);
+    else if (nb % 6 == 0) launch_pair_v8_w<6>(grid, s, a, use_band_pair);
     else launch_pair_v8_w<8>(grid, s, a, use_band_pair);
     return true;
 }
