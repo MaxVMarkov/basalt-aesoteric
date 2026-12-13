@@ -134,7 +134,8 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
-    if (!ensure_positions(positions, e)) return {model::Status::Error, e};
+    if (!ensure_positions(positions, e))
+        return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, e};
     if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
     if (split_) {
         size_t n0 = 0;

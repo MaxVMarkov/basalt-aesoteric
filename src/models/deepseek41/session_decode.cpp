@@ -132,7 +132,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
         std::string err;
         if (!prepare_draw(r, err)) return {model::Status::Error, err};
-        if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};
+        if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err))
+            return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
         return {};
     }
     for (int i = 0; i < r.n_tokens; ++i) {
@@ -140,7 +141,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         std::string err;
         if (last && !prepare_draw(r, err)) return {model::Status::Error, err};
         if (!step(r.tokens + i, 1, r.pos + i, last, last ? r.next_token : nullptr, last ? r.logits : nullptr, err))
-            return {model::Status::Error, err};
+            return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
     }
     return {};
 }
