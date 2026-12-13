@@ -71,7 +71,9 @@ size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
 // The entry of a conversation of `bytes`, not indexed yet: what its indexing allocates, allocated.
 std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const ConversationSource& c, uint64_t bytes) const {
     auto e = std::make_unique<Entry>();
-    e->key = key_of(*c.ids, *c.imgs, c.cvec);
+    e->scope = c.scope;
+    e->last_used_ns = c.last_used_ns ? c.last_used_ns : conversation_monotonic_ns();
+    e->key = key_of(*c.ids, *c.imgs, c.cvec, c.scope);
     e->name = conversation_name(identity_, e->key);
     e->bytes = bytes;
     e->cvec = c.cvec;
@@ -97,8 +99,9 @@ std::vector<const ConversationStore::Entry*> ConversationStore::superseded_locke
         const Entry& old = *p;
         int64_t deepest = 0;
         for (int64_t k : old.checks) deepest = std::max(deepest, k);
-        const bool same = old.mine && old.key == e.key;
-        const bool superseded = old.mine && old.cvec == e.cvec && deepest > 0 && held(old.ids, deepest) &&
+        const bool same = old.mine && old.key == e.key && old.scope == e.scope;
+        const bool superseded = old.mine && old.cvec == e.cvec && old.scope == e.scope && deepest > 0 &&
+                                held(old.ids, deepest) &&
                                 imgs_below(old.imgs, deepest) == imgs_below(e.imgs, deepest);
         if (same || superseded) out.push_back(&old);
     }
@@ -221,7 +224,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         img.live = {};
     }
     Job job;
-    job.key = key_of(*img.ids, *img.imgs, img.cvec);
+    job.key = key_of(*img.ids, *img.imgs, img.cvec, img.scope);
     job.name = conversation_name(identity_, job.key);
     job.bytes = img.bytes();
     if (job.bytes > budget_) {   // the eviction after it would remove it again
@@ -558,7 +561,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kBlockFile;
-        h.prefix_key = key_from_ids_hash(prefix_stream.digest(), (size_t) (c0 + kBlockCells), imgs);
+        h.prefix_key = key_from_ids_hash(prefix_stream.digest(), (size_t) (c0 + kBlockCells), imgs, img.scope);
         h.n_kv = (int64_t) img.kv.size();
         h.block_cells = kBlockCells;
         h.position = b;
@@ -579,9 +582,9 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         if (c->ids.size() >= ck_hashed) {
             ck_stream.update(ids.data() + ck_hashed, (c->ids.size() - ck_hashed) * sizeof(int32_t));
             ck_hashed = c->ids.size();
-            h.prefix_key = key_from_ids_hash(ck_stream.digest(), ck_hashed, imgs);
+            h.prefix_key = key_from_ids_hash(ck_stream.digest(), ck_hashed, imgs, img.scope);
         } else {
-            h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.cvec);
+            h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.cvec, img.scope);
         }
         h.n_ids = 0;
         h.position = (int64_t) c->ids.size();
@@ -591,10 +594,11 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     }
     // the conversation file: tokens, pictures, the live state, the checkpoints, the K/V shapes and its tail
     Srcs srcs;
-    srcs.reserve(16 + img.checkpoints.size() + img.kv.size() * 7);
+    srcs.reserve(17 + img.checkpoints.size() + img.kv.size() * 7);
     add(srcs, kIds, 0, ids.size() * 4, host_bytes(ids.data(), ids.size() * 4));
     add(srcs, kImgs, 0, imgs.size() * sizeof(ConversationImageKey),
         host_bytes(imgs.data(), imgs.size() * sizeof(ConversationImageKey)));
+    if (!img.scope.empty()) add(srcs, kScope, 0, img.scope.size(), host_bytes(img.scope.data(), img.scope.size()));
     bool live_checked = false;   // a checkpoint at the live end: its state file holds the live state
     for (const ConversationCheckpoint* c : img.checkpoints)
         live_checked = live_checked || (int64_t) c->ids.size() == n_ids;

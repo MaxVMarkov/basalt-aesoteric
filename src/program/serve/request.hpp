@@ -54,6 +54,8 @@ protected:
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
+    std::string req_scope{};   // scope=<hex>: tenant/caller cache isolation tag (never logged)
+    bool req_no_store{};       // no_store=1: skip all KV reuse and do not retain or park state
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
@@ -167,7 +169,8 @@ protected:
     Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
     /// The net prompt read: from that RESUME to the read's end, without the restore's time.
     double read_ms{};
-    bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
+    bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs,
+                     std::string_view pre_scope, uint64_t pre_ts);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
     Flow restore();

@@ -15,6 +15,7 @@ if __name__ == "__main__":  # basalt-bench runs this file from the caller's work
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import ROOT, flag_table
+from serve.engine.flags import flag_value
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.config_json import load_config_json
@@ -400,6 +401,14 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
         (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])
     if a.kv_pool != "on":   # a floor of KV held from start (full: every slot's whole context)
         (cli_words if a_cli.kv_pool != "on" else file_words).extend(["--kv-pool", a.kv_pool])
+    if a.cache_ttl_seconds is not None:
+        (cli_words if a_cli.cache_ttl_seconds is not None else file_words).extend(
+            ["--conversation-cache-ttl-s", str(a.cache_ttl_seconds)])
+    else:
+        env_ttl = env_cache_ttl_seconds()
+        if env_ttl is not None and flag_value(file_words, "--conversation-cache-ttl-s") is None and \
+                flag_value(cli_words, "--conversation-cache-ttl-s") is None:
+            file_words.extend(["--conversation-cache-ttl-s", str(env_ttl)])
     return a, file_argv + cli, file_words, cli_words
 
 
@@ -725,6 +734,47 @@ def budget_count(text: str) -> int:
     if n < 0:
         raise argparse.ArgumentTypeError(f"expected a whole number >= 0, not {n}")
     return n
+
+
+def env_cache_ttl_seconds() -> int | None:
+    """BASALT_PREFIX_CACHE_TTL_SECONDS as a nonnegative int, or None when unset."""
+    raw = os.environ.get("BASALT_PREFIX_CACHE_TTL_SECONDS")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        n = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"BASALT_PREFIX_CACHE_TTL_SECONDS: expected a whole number >= 0, not {raw!r}") from None
+    if n < 0:
+        raise ValueError(f"BASALT_PREFIX_CACHE_TTL_SECONDS: expected a whole number >= 0, not {n}")
+    return n
+
+
+def env_disable_vision_cache() -> bool:
+    """Whether BASALT_DISABLE_VISION_CACHE enables cross-request vision cache bypass."""
+    raw = (os.environ.get("BASALT_DISABLE_VISION_CACHE") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def effective_cache_ttl_seconds(a, engine_words=()) -> int:
+    """Resolved KV prefix cache TTL in seconds (CLI/config > env > engine flag > 0)."""
+    val = getattr(a, "cache_ttl_seconds", None)
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    env_ttl = env_cache_ttl_seconds()
+    if env_ttl is not None:
+        return env_ttl
+    raw = flag_value(list(engine_words), "--conversation-cache-ttl-s")
+    try:
+        return max(0, int(raw)) if raw is not None else 0
+    except ValueError:
+        return 0
+
+
+def effective_disable_vision_cache(a) -> bool:
+    """Resolved multimodal cache disable flag (CLI/config or BASALT_DISABLE_VISION_CACHE)."""
+    val = getattr(a, "disable_vision_cache", False)
+    return (val is True) or env_disable_vision_cache()
 
 
 def answer_room(text: str) -> str | int:

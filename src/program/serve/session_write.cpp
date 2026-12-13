@@ -26,7 +26,8 @@ std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
 /// The session's conversation as an image: its running state and its positional state by layer.
 bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
              const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
-             basalt::core::ConversationSegmentPool* pool, bool reuse_restored) {
+             basalt::core::ConversationSegmentPool* pool, bool reuse_restored,
+             std::string_view scope, uint64_t ts_ns) {
     const int64_t positions = (int64_t) ids.size();
     const bool retained = reuse_restored && conversations->peek_reuse(&session()) != nullptr;
     // A retained capture admits its growth peak; warm credit only funds fresh captures.
@@ -40,6 +41,11 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
         ~ClearWarm() { if (pool) pool->clear(false); }
     } clear_warm{warm ? pool : nullptr};
     const size_t warm_before = warm ? pool->bytes() : 0;
+    const uint64_t ts = ts_ns ? ts_ns : basalt::core::conversation_monotonic_ns();
+    image.scope = std::string(scope);
+    image.last_used_ns = ts;
+    image.live.scope = image.scope;
+    image.live.last_used_ns = ts;
     image.live.ids = ids;
     image.live.imgs = imgs;
     state_refused = false;
@@ -96,10 +102,13 @@ bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& c
 /// (write_beside) when they can; `failed` then tells a failed window, which ends the request.  True when the disk
 /// tier holds it afterwards.
 bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                        const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed) {
+                        const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed,
+                        std::string_view scope, uint64_t ts_ns) {
     const int64_t positions = (int64_t) ids.size();
     basalt::core::SavedConversation head;   // the running state: the tokens and checkpoints are read where they are
     head.cvec = cvec;
+    head.scope = std::string(scope);
+    head.last_used_ns = ts_ns ? ts_ns : basalt::core::conversation_monotonic_ns();
     try {
         if (const basalt::model::Result r = save_running_now(head.live.state_a, positions); !r.ok()) {
             e = r.message;
@@ -185,7 +194,7 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
 /// one at a time, and making room would wait for that one.  `failed` as write_from_session's.
 bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                     const std::vector<ConvCheckpoint>& cks, bool cvec, uint64_t floor, const char* what, std::string& e,
-                    bool say, bool* failed) {
+                    bool say, bool* failed, std::string_view scope, uint64_t ts_ns) {
     if (disk.writing_here()) {
         e = "a write from a session is going on";
         return false;
@@ -205,7 +214,7 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
         return false;
     }
     parking_admitted();
-    if (!write_from_session(ids, imgs, cks, cvec, e, failed)) {
+    if (!write_from_session(ids, imgs, cks, cvec, e, failed, scope, ts_ns)) {
         if (say && !(failed && *failed)) basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", e.c_str());
         return false;
     }
@@ -217,16 +226,18 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
 bool SessionRuntime::park_current(size_t held, int64_t kept) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     if (!live_ok || live.empty()) return true;
+    if (!basalt::core::conversation_fresh(live_ts, o.conversation_cache_ttl_s)) return true;
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
     const bool ram_on = conversations->enabled();
     if (!ram_on && !disk.enabled()) return park_untiered();
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
-        const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
+        const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached, live_scope,
+                                                      o.conversation_cache_ttl_s);
         const size_t dropped = cover
-            ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached)
-            : conversations->drop_superseded(live, live_imgs, checks, cvec_cached);
+            ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached, live_scope)
+            : conversations->drop_superseded(live, live_imgs, checks, cvec_cached, 0, false, live_scope);
         if (dropped)
             basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                               "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
@@ -235,7 +246,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
             return true;
         }
     }
-    const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached);
+    const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached, live_scope);
     bool to_disk = !ram_on;
     if (to_disk && !disk_wants) return true;
     const int64_t positions = (int64_t) live.size();
@@ -270,7 +281,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         const auto t0 = Clock::now();
         std::string se;
         bool failed = false;
-        const bool stored = write_streamed(live, live_imgs, checks, cvec_cached, guard, "parking", se, true, &failed);
+        const bool stored = write_streamed(live, live_imgs, checks, cvec_cached, guard, "parking", se, true, &failed,
+                                           live_scope, live_ts);
         if (failed) {   // as a failed window beside a prompt read: the request ends
             err = se;
             return false;
@@ -322,7 +334,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // dropped). The disk tier, where it can take the image, was already preferred above.
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
-    if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
+    if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true, live_scope, live_ts)) {
         if (!state_refused) return false;
         // not a failure of the request: the conversation is read again if it comes back
         note_state_refused("parking a conversation", err);
@@ -340,7 +352,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     report_conversations();
     for (auto& s : conversations->take_spilled())
-        if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), disk_queue_cap());
+        if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec, s.scope)) disk.put(std::move(s), disk_queue_cap());
     return true;
 }
 
@@ -376,7 +388,8 @@ bool SessionRuntime::park_untiered() {
     basalt::core::SavedConversation image;
     bool captured = false;
     try {
-        captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
+        captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr, false,
+                           live_scope, live_ts);
     } catch (const std::bad_alloc&) {
         err = "out of memory";
     }
@@ -437,7 +450,7 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
     if (touch_check(to, source)) return true;
     const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
     ConvCheckpoint c;
-    if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c)) {
+    if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c, live_scope)) {
         if (!state_refused) return false;
         note_state_refused("a prompt-cache checkpoint", err);
         err.clear();

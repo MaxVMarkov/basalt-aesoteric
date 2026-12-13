@@ -246,6 +246,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `conversation-cache-eviction` | entry or engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
 | `conversation-cache-disk-mib` | entry or engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
 | `conversation-cache-disk-queue-mib` | entry or engine | MiB | 4096 | RAM limit for queued snapshots, including the one being written. Direct writes from a session bypass this limit. Set `conversation-cache-disk-mib` to 0 to disable disk caching. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
+| `conversation-cache-ttl-s` | entry or engine | seconds | 0 (off) | Expire cached KV prefixes (live state, slots, RAM and disk conversations) after N seconds of inactivity. |
 | `conversation-cache-disk-min-tokens` | entry or engine | tokens | the model's floor (8192 for most) | Store on disk only conversations of at least this many tokens; RAM parking is unchanged. |
 | `conversation-cache-dir` | entry or engine | directory | model cache folder | Another folder for the disk tier. |
 
@@ -259,6 +260,8 @@ When `conversation-cache-mib` is enabled, every parked conversation counts towar
 | `vision` | entry or engine | `off`, `dynamic`, `cpu`, GPU number | `off` | Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision) |
 | `vision-exe` | entry or engine | path | none | The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary. |
 | `media-cache` | entry or engine | switch | off | With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it. |
+| `cache-ttl-seconds` | entry or engine | seconds | 0 (off) | Expire cached KV prefixes after N seconds (`0` = off; forwarded as `--conversation-cache-ttl-s`, also `BASALT_PREFIX_CACHE_TTL_SECONDS`). |
+| `disable-vision-cache` | entry or engine | switch | off | Bypass cross-request vision disk and RAM cache and delete temporary `.sve` files after use (also `BASALT_DISABLE_VISION_CACHE=1`). |
 | `image-url-host` | server | `HOST` or `HOST:PORT`, repeatable | none | Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md) |
 | `image-dir` | server | directory, repeatable | none | Allow image files under this directory from other machines. [image sources](image-sources.md) |
 | `image-remote-only` | server | switch | off | Treat this machine's requests as remote too. [image sources](image-sources.md) |

@@ -18,6 +18,8 @@ from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerStarting)
+from serve.engine.process import (CACHE_NO_STORE_KEY, CACHE_RETENTION_FIELD, CACHE_SCOPE_FIELD, CACHE_SCOPE_KEY,
+                                  hash_cache_scope)
 from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
@@ -36,9 +38,15 @@ from serve.api.openapi import docs_page, spec as openapi_spec
 
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
 # editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
+PRIVATE_POST_PREFIX = "/basalt/private"
+PRIVATE_POST_PATHS = frozenset({
+    "/v1/chat/completions", "/v1/chat/completions/input_tokens", "/v1/completions", "/tokenize",
+})
 POST_ONLY_PATHS = frozenset({
-    "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
+    "/v1/chat/completions", "/v1/chat/completions/input_tokens", "/v1/completions", "/v1/messages",
+    "/v1/messages/count_tokens", "/v1/responses",
     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
+    *(PRIVATE_POST_PREFIX + p for p in PRIVATE_POST_PATHS),
 })
 # OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
 # as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
@@ -158,6 +166,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         turn = None                                         # this request's router turn
         sse_open = False                                    # the stream's headers went out
         live = None                                         # this request's entry in router.live (answer now)
+        _req_cache_scope = None                             # domain-hashed strata_cache_scope (never logged)
+        _req_no_store = False                               # prompt_cache_retention == "none"
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -235,12 +245,35 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
+        def _extract_cache_controls(self, req: dict) -> tuple[str | None, bool]:
+            """Strip strata_cache_scope from req (and extra_body) before logging/monitoring and parse
+            prompt_cache_retention. Never includes any scope value in error messages."""
+            raw_scope = req.pop(CACHE_SCOPE_FIELD, None)
+            extra = req.get("extra_body")
+            if isinstance(extra, dict):
+                extra_scope = extra.pop(CACHE_SCOPE_FIELD, None)
+                if raw_scope is None:
+                    raw_scope = extra_scope
+            if raw_scope is not None:
+                if not isinstance(raw_scope, str) or not raw_scope:
+                    raise ValueError(f"{CACHE_SCOPE_FIELD}: expected a non-empty string")
+                hashed_scope = hash_cache_scope(raw_scope)
+            else:
+                hashed_scope = None
+            retention = req.get(CACHE_RETENTION_FIELD)
+            if retention is None and isinstance(extra, dict):
+                retention = extra.pop(CACHE_RETENTION_FIELD, None)
+            if retention is not None:
+                if not isinstance(retention, str) or retention not in ("none", "in_memory", "in-memory", "24h"):
+                    raise ValueError(f"{CACHE_RETENTION_FIELD}: expected 'none', 'in_memory', or '24h'")
+            return hashed_scope, retention == "none"
+
         def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
             prefix = ""
-            if live is not None and not live.session and self.svc in router.pools:
+            if live is not None and not live.session and self.svc in router.pools and not self._req_no_store:
                 if messages is None:
                     prefix = "text\n" + prompt[:POOL_PREFIX_CHARS]
                 else:
@@ -254,6 +287,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         if remaining <= 0:
                             break
                     prefix = "".join(chunks)
+                if prefix and self._req_cache_scope:
+                    prefix = f"scope:{self._req_cache_scope}\n" + prefix
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
                                     prefix=prefix)
             if not router.wait(self.turn, 0):
@@ -552,6 +587,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             elif path == "/props":
                 if self._authorized():
                     self._props()
+            elif path == "/basalt/private/capabilities":
+                if self._authorized():
+                    self._capabilities()
             elif path == "/slots":
                 if self._authorized():
                     self._json(200, router.slot_rows(router.shown()))
@@ -574,6 +612,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         @starting_guard
         def do_POST(self):
             path = request_path(self.path)   # clients post /v1/messages?beta=true
+            if path.startswith(PRIVATE_POST_PREFIX + "/"):
+                candidate = path[len(PRIVATE_POST_PREFIX):]
+                if candidate in PRIVATE_POST_PATHS:
+                    path = candidate
             if not _serves(path, surface):
                 self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
@@ -754,8 +796,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 requested = req.get("model")
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it
                 raw_model_optional = requested is None and path in (
-                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/api/v1/generate",
-                    "/api/extra/generate/stream", "/api/extra/tokencount")
+                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/v1/chat/completions/input_tokens",
+                    "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount")
                 router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
                 if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
@@ -766,8 +808,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
+                # Strip strata_cache_scope BEFORE monitor.begin() so the scope never lands in monitor/logs.
+                self._req_cache_scope, self._req_no_store = self._extract_cache_controls(req)
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
+                if self._req_cache_scope is not None:
+                    req[CACHE_SCOPE_KEY] = self._req_cache_scope
+                if self._req_no_store:
+                    req[CACHE_NO_STORE_KEY] = True
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
@@ -776,6 +824,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._responses(req)
                     elif path == "/v1/chat/completions":
                         self._openai(req)
+                    elif path == "/v1/chat/completions/input_tokens":
+                        self._openai_input_tokens(req)
                     elif path == "/v1/completions":
                         self._completions(req)
                     elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":

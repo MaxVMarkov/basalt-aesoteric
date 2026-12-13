@@ -272,6 +272,11 @@ def _paths() -> dict:
                                    "content": {"application/json": {"schema": _ref("ChatCompletion")},
                                                "text/event-stream": {"schema": _ref("ChatChunk")}}},
                            "400": _err(), "401": _err()}})},
+        "/v1/chat/completions/input_tokens": {"post": post(
+            "Chat", "countChatInputTokens", "exact rendered prompt token count for a chat request", "ChatRequest",
+            {"responses": {"200": {"description": "the input token count",
+                                   "content": {"application/json": {"schema": _ref("CountTokensResponse")}}},
+                           "400": _err(), "401": _err()}})},
         "/v1/completions": {"post": post("Chat", "createCompletion", "the raw completion path", "CompletionRequest")},
         "/v1/messages": {"post": post("Messages", "createMessage", "one answer, streamed or not", "MessagesRequest",
                                       {"responses": {"200": {"description": "the message, or `text/event-stream` events under `stream`",

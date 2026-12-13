@@ -293,6 +293,8 @@ public:
     // instead of reading it again.
     std::vector<int32_t> live{};
     std::vector<ImgKey> live_imgs{};
+    std::string live_scope{};
+    uint64_t live_ts{};
     std::vector<ImgKey> req_imgs{};
     bool live_ok{};
     std::vector<ConvCheckpoint> checks{};
@@ -315,7 +317,7 @@ public:
     /// Session `s`'s running state at `to` (the conversation `ids[0..to)`, its pictures `imgs`) into `c`: snapshotted on
     /// the device now, it moves to the host while the work goes on (ckd).
     bool capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
-                       std::vector<ImgKey> imgs, ConvCheckpoint& c);
+                       std::vector<ImgKey> imgs, ConvCheckpoint& c, std::string_view scope = {});
     /// The session's running state was refused (a model that keeps no checkpoint, or none at that position) by the last
     /// capture_check or conversation capture: the caller goes on without that checkpoint or parked copy instead of
     /// failing the request, and the conversation is read again when it returns.
@@ -363,7 +365,8 @@ public:
     // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
     uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
     uint64_t disk_floor{};
-    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
+    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec,
+                  std::string_view scope = {});
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};
@@ -404,7 +407,7 @@ public:
         int64_t held = 0;    ///< the tokens it holds
         bool turn = false;   ///< the prompt keeps the latest turn, even if the client omitted the reply's thinking
     };
-    std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
+    std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media, std::string_view scope = {}) const;
     /// Holds a prompt and returns its handle.
     uint64_t hold_prompt(HeldPrompt&& p);
     /// PROMPTI [img] <id,id,...>, from the input thread: held and answered.
@@ -443,6 +446,9 @@ public:
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         bool cvec = true;              ///< the control vector setting `ids` were read with
+        std::string scope;             ///< tenant/caller cache scope (empty when unscoped)
+        uint64_t last_used_ns = 0;     ///< monotonic timestamp of last use (for TTL expiry)
+        bool no_store = false;         ///< request asked not to retain/reuse KV state
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's
@@ -563,6 +569,8 @@ public:
         std::vector<ImgKey> live_imgs;
         bool live_ok = false, cvec = true;
         std::vector<ConvCheckpoint> checks;
+        std::string scope;
+        uint64_t ts = 0;
     };
     SoloBook* solo_out{};
     /// Clears the solo session's bookkeeping (or its stashed SoloBook while an in-slot request works on slot > 0).
@@ -574,15 +582,20 @@ public:
             solo_out->live_imgs.clear();
             solo_out->live_ok = false;
             solo_out->checks.clear();
+            solo_out->scope.clear();
+            solo_out->ts = 0;
         } else {
             live.clear();
             live_imgs.clear();
             live_ok = false;
             checks.clear();
+            live_scope.clear();
+            live_ts = 0;
         }
     }
     std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }
     bool solo_cvec() const { return solo_out != nullptr ? solo_out->cvec : cvec_cached; }
+    const std::string& solo_scope() const { return solo_out != nullptr ? solo_out->scope : live_scope; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted

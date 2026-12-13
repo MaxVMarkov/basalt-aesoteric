@@ -33,6 +33,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -92,14 +93,17 @@ public:
     bool enabled() const { return open_; }
     uint64_t budget() const { return budget_; }
 
-    /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector
-    /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
-    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
+    /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures, control-vector
+    /// state and cache scope, and fresh under `ttl_s` when > 0), at most prompt.size() - 1 tokens; tokens == 0 when
+    /// there is none.
+    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec,
+               std::string_view scope = {}, int64_t ttl_s = 0, uint64_t now_ns = 0) const;
 
     /// Each stored conversation of this identity with no pictures and the control-vector state `cvec`: its live tokens,
     /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
     /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
-    void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const;
+    void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f,
+                       std::string_view scope = {}, int64_t ttl_s = 0, uint64_t now_ns = 0) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
@@ -155,8 +159,9 @@ public:
     /// eviction.  Returns at once: the files of a write in progress are removed when the writer ends it.
     Cleared clear();
 
-    /// Whether an image with these live tokens is stored or queued.
-    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
+    /// Whether an image with these live tokens and cache scope is stored or queued (and fresh under `ttl_s` when > 0).
+    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
+               std::string_view scope = {}, int64_t ttl_s = 0, uint64_t now_ns = 0) const;
 
     /// Waits until every queued image is written and its RAM given back; `waiting` is called about once a second
     /// meanwhile.

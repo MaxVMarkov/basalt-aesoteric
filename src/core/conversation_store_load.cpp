@@ -163,8 +163,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
                              std::unique_ptr<ConversationKvRead>* kv_read) {
     std::shared_lock<std::shared_mutex> publication(publish_mu_);   // the files are the indexed ones while they open
     std::shared_ptr<Job> job;
-    std::string name;
-    uint64_t entry_id = 0;
+    std::string name, scope;
+    uint64_t entry_id = 0, last_used_ns = 0;
     Header head{};
     std::vector<Section> table;
     std::vector<int32_t> all_ids, ids;
@@ -178,8 +178,11 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (ep == nullptr) { error = "conversation store: no such entry"; return false; }
         Entry& e = *ep;
         e.used = ++clock_;
+        e.last_used_ns = conversation_monotonic_ns();
         job = e.job;
         name = e.name;
+        scope = e.scope;
+        last_used_ns = e.last_used_ns;
         entry_id = e.id;
         head = e.head;
         table = e.table;
@@ -195,8 +198,12 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     const int64_t P = m.tokens;
     if ((size_t) P != ids.size()) { error = "conversation store: the match is longer than the image"; return false; }
     SavedConversation img;
+    img.scope = scope;
+    img.last_used_ns = last_used_ns;
     img.live.ids = ids;
     img.live.imgs = imgs;
+    img.live.scope = scope;
+    img.live.last_used_ns = last_used_ns;
     if (job) {
         // still queued: the parts come out of the image in RAM (the writer only reads it too)
         const SavedConversation& src = job->image;
@@ -218,6 +225,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (cut.root >= 0) {
             ConversationCheckpoint root = src.checkpoints[(size_t) cut.root];
             root.used = 0;
+            root.scope = scope;
+            root.last_used_ns = last_used_ns;
             img.checkpoints.push_back(std::move(root));
         }
         if (cut.live >= 0) {
@@ -225,6 +234,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             at.ids = img.live.ids;
             at.imgs = img.live.imgs;
             at.source = state.source;
+            at.scope = scope;
+            at.last_used_ns = last_used_ns;
             copy_state(state, at);
             img.checkpoints.push_back(std::move(at));
         }
@@ -297,7 +308,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
         if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
         const Opened& f = opened.back();
-        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, cvec);
+        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, cvec, scope);
         if (f.h.prefix_key != prefix || f.h.position != position ||
             content_key(f.tab, f.hashes, prefix) != key) {
             error = "its bytes or its tokens do not match its key";
@@ -511,7 +522,11 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
                                                       : ConversationCheckpoint::kTurnEnd;
     };
     root.source = source_of(cut.root);
+    root.scope = scope;
+    root.last_used_ns = last_used_ns;
     at.source = source_of(cut.live);
+    at.scope = scope;
+    at.last_used_ns = last_used_ns;
     if (cut.root >= 0) img.checkpoints.push_back(std::move(root));
     if (cut.live >= 0) {
         at.ids = img.live.ids;

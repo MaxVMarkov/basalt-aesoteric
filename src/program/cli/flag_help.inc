@@ -97,6 +97,7 @@
 "                       when a prompt starts with one, also after a restart (default 0 = off)\n"
 "  --conversation-cache-disk-queue-mib N  --serve: at most N MiB of RAM for queued conversation writes\n"
 "                       (default 4096). Direct writes from a session bypass the queue\n"
+"  --conversation-cache-ttl-s N  --serve: expire cached KV prefixes after N seconds (default 0 = off)\n"
 "  --conversation-cache-eviction NAME  --serve: which parked conversation leaves the RAM cache first when\n"
 "                       it is under pressure: lru (default, the oldest) or value (the least expected\n"
 "                       prefill saved per MiB of RAM kept)\n"

@@ -11,6 +11,8 @@ from serve.prompt import PromptText, room_error
 
 
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
+_CACHE_SCOPE_KEY = "_basalt_cache_scope"
+_CACHE_NO_STORE_KEY = "_basalt_cache_no_store"
 
 
 class EngineBatch:
@@ -44,7 +46,10 @@ class EngineBatch:
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False, stamps=None):
-        keys = self.sampling_keys(sampling or {})
+        sampling = sampling or {}
+        req_scope = sampling.get(_CACHE_SCOPE_KEY) or None
+        req_no_store = bool(sampling.get(_CACHE_NO_STORE_KEY))
+        keys = self.sampling_keys(sampling)
         if isinstance(ids, PromptText) and ids.clip:
             keys += " clip=1"
         out: list[int] = []
@@ -66,14 +71,19 @@ class EngineBatch:
                 meet, epoch, turns = [], [], set()
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
-                meet, turns = self._meet(handle, self.gen)
+                if req_no_store:
+                    meet, turns = [0] * self.batch, set()
+                else:
+                    meet, turns = (
+                        self._meet(handle, self.gen, scope=req_scope) if req_scope else self._meet(handle, self.gen)
+                    )
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
             return keys + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
 
         def can_yield() -> bool:
-            return not embeddings or self.info.get("prefill_yield_media") == 1
+            return not req_no_store and (not embeddings or self.info.get("prefill_yield_media") == 1)
 
         def size() -> int:
             return n + len(extra)
@@ -109,6 +119,11 @@ class EngineBatch:
                     self.last["effective_cap"] = cap_limit
                 if eff_prompt is not None:
                     self.last["effective_prompt"] = eff_prompt
+
+        def pick(m):
+            if req_scope is not None or req_no_store:
+                return self.pick_slot(m, size(), session, pin_session, turns, scope=req_scope, no_store=req_no_store)
+            return self.pick_slot(m, size(), session, pin_session, turns)
         ok = yield from self._take_control(cancel, size())
         if not ok:
             return
@@ -144,13 +159,13 @@ class EngineBatch:
                         and not self.info.get("continuous")
                     if alone and left > 1 and any_slot:
                         solo_meets = meets()
-                        solo_slot = self.pick_slot(solo_meets, size(), session, pin_session, turns)
+                        solo_slot = pick(solo_meets)   # the slot holding the longest start, else a free one
                         if solo_slot is None:
                             alone = False
                         else:
                             self.note_slot_choice(solo_slot, solo_meets, size(), session, turns)
                             self.slot_busy[solo_slot] = True
-                            self.claim_slot(solo_slot, session)
+                            self.claim_slot(solo_slot, session, scope=req_scope, no_store=req_no_store)
                             reserved, reserved_gen = solo_slot, self.gen
                 if alone and left > 1:
                     if solo_slot is not None:
@@ -186,11 +201,11 @@ class EngineBatch:
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         yield_meets = meets()
-                                        reserved = self.pick_slot(yield_meets, size(), session, pin_session, turns)
+                                        reserved = pick(yield_meets)
                                         if reserved is not None:
                                             self.note_slot_choice(reserved, yield_meets, size(), session, turns)
                                             self.slot_busy[reserved] = True
-                                            self.claim_slot(reserved, session)
+                                            self.claim_slot(reserved, session, scope=req_scope, no_store=req_no_store)
                                             reserved_gen = self.gen
                                 if reserved is not None:    # (a solo run in a slot parks its read in that slot)
                                     self._send(f"BYIELD {reserved}")
@@ -208,7 +223,8 @@ class EngineBatch:
                         slot, slot_gen, reserved, reserved_gen = reserved, reserved_gen, None, None
                     elif reserved is not None:              # did not give way: release the slot
                         if self.gen == reserved_gen:
-                            self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
+                            self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set(),
+                                            scope=req_scope, no_store=req_no_store)
                             if solo_slot is not None:
                                 note(solo_slot)
                             with self.slot_cv:
@@ -246,14 +262,14 @@ class EngineBatch:
                                         self.admission.leave(ticket)
                                         ticket = None
                                     cur_meets = meets()
-                                    slot = self.pick_slot(cur_meets, size(), session, pin_session, turns)
+                                    slot = pick(cur_meets)
                                     if ticket is not None and slot is not None:
                                         busy_sessions = {self.slot_owner[b] for b in self.slot_order
                                                          if self.slot_busy[b] and b in self.slot_owner}
                                         if self.admission.may_go(ticket, busy_sessions):
                                             self.note_slot_choice(slot, cur_meets, size(), session, turns)
                                             self.slot_busy[slot] = True
-                                            self.claim_slot(slot, session)
+                                            self.claim_slot(slot, session, scope=req_scope, no_store=req_no_store)
                                             slot_gen = self.gen
                                             self.admission.leave(ticket)
                                             ticket = None
@@ -289,7 +305,7 @@ class EngineBatch:
                                 self._yielded = None
                                 continue
                         if self._yielded is not None:           # gave way: waiting requests go first
-                            self._hold(slot, self._yielded[1])
+                            self._hold(slot, self._yielded[1], scope=req_scope)
                             note(slot)
                             self._yielded = None
                             yields += 1
@@ -467,8 +483,8 @@ class EngineBatch:
                         self._note_bdone(slot, f)
                         self._bdone_last(f)
                         # the slot holds the prompt and every token fed (all but the last)
-                        self._hold(slot, size() + len(out) - gen0 - 1 if len(out) > gen0 else 0,
-                                   cancelled=cancel.is_set())
+                        held_tokens = 0 if req_no_store else (size() + len(out) - gen0 - 1 if len(out) > gen0 else 0)
+                        self._hold(slot, held_tokens, cancelled=cancel.is_set(), scope=None if req_no_store else req_scope)
                         note(slot)
                         again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < cap_limit
                                  and not (out and out[-1] in self.eos_ids())
@@ -520,7 +536,8 @@ class EngineBatch:
                 self._release_control()
             if reserved is not None and self.gen == reserved_gen:
                 if reserved == solo_slot:
-                    self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
+                    self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set(),
+                                    scope=req_scope, no_store=req_no_store)
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_cv.notify_all()
@@ -529,7 +546,7 @@ class EngineBatch:
                 if phase == "slot":
                     self._hold(slot, 0)
                     f = self._release_slot_when_done(slot, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
-                                                     born=slot_gen)
+                                                     born=slot_gen, scope=req_scope, no_store=req_no_store)
                     if f is not None:
                         self._bdone_last(f)
                         self._carry_run(carry, first, last0, True)

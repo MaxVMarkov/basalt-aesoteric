@@ -196,6 +196,9 @@ conversation-cache-disk-mib.doc = {type = "MiB", default = "0 (off)", text = "Di
 conversation-cache-disk-queue-mib.flag = {value = "N", type = "count", limit = "mib", default = 4096}
 conversation-cache-disk-queue-mib.help = "--serve: at most N MiB of RAM for queued conversation writes\n(default {default}). Direct writes from a session bypass the queue"
 conversation-cache-disk-queue-mib.doc = {type = "MiB", default = "4096", text = "RAM limit for queued snapshots, including the one being written. Direct writes from a session bypass this limit. Set `conversation-cache-disk-mib` to 0 to disable disk caching. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
+conversation-cache-ttl-s.flag = {value = "N", type = "count", limit = "i32", default = 0}
+conversation-cache-ttl-s.help = "--serve: expire cached KV prefixes after N seconds (default {default} = off)"
+conversation-cache-ttl-s.doc = {type = "seconds", default = "0 (off)", text = "Expire cached KV prefixes (live state, slots, RAM and disk conversations) after N seconds of inactivity."}
 conversation-cache-eviction.flag = {value = "NAME", type = "choice", choices = ["lru", "value"], default = "lru", error = "--conversation-cache-eviction: lru or value"}
 conversation-cache-eviction.help = "--serve: which parked conversation leaves the RAM cache first when\nit is under pressure: lru (default, the oldest) or value (the least expected\nprefill saved per MiB of RAM kept)"
 conversation-cache-eviction.doc = {type = "`lru` or `value`", default = "`lru`", text = "Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept."}
@@ -482,6 +485,12 @@ vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder e
 media-cache.flag = {action = "switch", scope = "entry"}
 media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
 media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}
+cache-ttl-seconds.flag = {value = "N", type = "budget", scope = "entry"}
+cache-ttl-seconds.help = "expire cached KV prefixes after N seconds (0 = off; forwarded as --conversation-cache-ttl-s; also BASALT_PREFIX_CACHE_TTL_SECONDS)"
+cache-ttl-seconds.doc = {type = "seconds", default = "0 (off)", text = "Expire cached KV prefixes after N seconds (`0` = off; forwarded as `--conversation-cache-ttl-s`, also `BASALT_PREFIX_CACHE_TTL_SECONDS`)."}
+disable-vision-cache.flag = {action = "switch", scope = "entry"}
+disable-vision-cache.help = "bypass cross-request vision disk/RAM cache and delete temp .sve files after use (also BASALT_DISABLE_VISION_CACHE=1)"
+disable-vision-cache.doc = {type = "switch", default = "off", text = "Bypass cross-request vision disk and RAM cache and delete temporary `.sve` files after use (also `BASALT_DISABLE_VISION_CACHE=1`)."}
 image-url-host.flag = {value = "HOST[:PORT]", type = "image-url-host", action = "append"}
 image-url-host.help = "let requests from other machines name http(s) image URLs on exactly this host (repeatable; without a port, 80 and 443). A name must resolve to public addresses; an IP address is taken as written. Requests from this machine need no flag"
 image-url-host.doc = {type = "`HOST` or `HOST:PORT`, repeatable", default = "none", text = "Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md)"}

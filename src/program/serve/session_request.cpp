@@ -258,6 +258,8 @@ Flow SessionRequest::restore_image() {
         drop_incoming();
         runtime_.live.clear();
         runtime_.live_imgs.clear();
+        runtime_.live_scope.clear();
+        runtime_.live_ts = 0;
         runtime_.checks.clear();
         resume = 0;
         from_live = false;
