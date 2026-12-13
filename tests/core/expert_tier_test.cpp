@@ -888,6 +888,102 @@ int main() {
                                         compact_h, spill_h);
                         }
                     }
+                    {
+                        // Permanent VRAM homes (partial RAM + 100% VRAM) on a v8 per-expert pack: exact compact VRAM
+                        // sizing; and for 100% VRAM homes (homes_.ram == 0), zero host RAM and zero fetch scratch.
+                        auto run_home_case = [&](const char* cname, int n_vram, int n_ram, uint64_t exact_b, bool all_vram) {
+                            core::ExpertTierSpec sh;
+                            sh.area = "basalt test";
+                            sh.name = cname;
+                            sh.n_layers = k3Layers;
+                            sh.n_expert = kExperts;
+                            sh.top_k = 4;
+                            sh.n_embd = kDim;
+                            sh.n_ff = kDim;
+                            sh.layers = v3_layers;
+                            sh.path = v3_path;
+                            sh.fd = v3_fd;
+                            sh.range = core::FileRange(v3_path, 0, v3_data.size());
+                            sh.keep_homes = true;
+                            sh.fetch_scratch = all_vram ? 6 : 0;
+                            sh.diag_tier_vram = n_vram;
+                            sh.diag_tier_ram = n_ram;
+                            core::ExpertTier th(sh);
+                            core::LoadPlan pl;
+                            core::ExpertTier::Reserve res;
+                            bool ok_h = th.open(res, h_rows, pl, err);
+                            if (ok_h) {
+                                core::Loader ld;
+                                ok_h = ld.run(pl, err) && th.attach(err);
+                            }
+                            if (!ok_h) std::fprintf(stderr, "%s: %s\n", cname, err.c_str());
+                            CHECK(ok_h);
+                            if (!ok_h) return;
+                            const uint64_t uniform_h = (uint64_t) k3Layers * (uint64_t) n_vram * a_xl;
+                            const uint64_t actual_h = th.slots_by_card()[0].bytes;
+                            CHECK(th.slots() == (int64_t) k3Layers * n_vram);
+                            CHECK(actual_h == exact_b && actual_h < uniform_h);
+                            if (all_vram) {
+                                CHECK(th.ram_bytes() == 0);
+                                CHECK(th.fetch_scratch_bytes() == 0);
+                            }
+                            auto verify_homes = [&]() {
+                                int n_dev = 0;
+                                std::vector<uint8_t> buf(L_xl.bytes);
+                                for (int l = 0; l < k3Layers; ++l) {
+                                    const auto& ly = v3_layers[(size_t) l];
+                                    for (int e = 0; e < kExperts; ++e) {
+                                        const core::ExpertTier::Source src = th.locate(l, e);
+                                        if (e < n_vram) {
+                                            CHECK(src.dev != nullptr && (!all_vram || src.pinned == nullptr));
+                                            if (!src.dev) continue;
+                                            ++n_dev;
+                                            const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                            const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                            CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                            CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                        } else {
+                                            CHECK(src.dev == nullptr && src.pinned != nullptr);
+                                        }
+                                    }
+                                }
+                                CHECK(n_dev == k3Layers * n_vram);
+                            };
+                            verify_homes();
+                            Lcg rh{all_vram ? 13579u : 98765u};
+                            for (int t = 0; t < 100; ++t) {
+                                th.begin_token(1);
+                                for (int l = 0; l < k3Layers; ++l) {
+                                    int32_t ids[4];
+                                    int n = 0;
+                                    while (n < 4) {
+                                        const int32_t e = (int32_t) (rh.next() % kExperts);
+                                        bool dup = false;
+                                        for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                                        if (!dup) ids[n++] = e;
+                                    }
+                                    core::ExpertTier::Lookup lk;
+                                    CHECK(th.lookup(l, ids, 4, lk, err));
+                                    if (all_vram) {
+                                        for (int j = 0; j < 4; ++j) CHECK(lk.dev[j] != nullptr);
+                                        CHECK(th.fetch(l, lk) == 0);
+                                    } else {
+                                        if (th.fetch(l, lk) > 0) th.await_fetch(nullptr);
+                                        th.promote(l, lk);
+                                        th.mark_gap(nullptr);
+                                        th.pump(l, 4);
+                                    }
+                                }
+                            }
+                            if (!all_vram) { th.settle(); verify_homes(); }
+                            std::printf("expert_tier_test: %s ok (vram=%llu == exact=%llu < uniform=%llu)\n",
+                                        cname, (unsigned long long) actual_h, (unsigned long long) exact_b, (unsigned long long) uniform_h);
+                        };
+                        run_home_case("test-v8-compact-homes", 24, kExperts - 24,
+                                      (uint64_t) k3Layers * (6ull * a_xl + 10ull * a_md + 8ull * a_sm), false);
+                        run_home_case("test-v8-all-vram-homes", kExperts, 0,
+                                      (uint64_t) k3Layers * (6ull * a_xl + 10ull * a_md + 32ull * a_sm), true);
+                    }
                     platform::close_fd(v3_fd);
                 }
             }

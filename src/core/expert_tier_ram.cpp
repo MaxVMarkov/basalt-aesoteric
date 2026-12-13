@@ -179,6 +179,8 @@ bool ExpertTier::attach(std::string& err) {
 // rather than activating a tiny bank that would starve wide-window fetches.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr) return;
+    // fetch_impl() only stages pinned RAM misses; skip the ~160 MiB scratch arena when no experts live in RAM.
+    if (homes_.ram <= 0) return;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return;
@@ -458,6 +460,38 @@ int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uin
     while (lo < hi) {
         const int64_t mid = lo + (hi - lo + 1) / 2;
         if (tiered_base_bytes(mid) <= avail_b) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+uint64_t ExpertTier::compact_home_bytes(int64_t per_layer) const {
+    const int64_t N = std::clamp<int64_t>(per_layer, 0, n_expert_);
+    uint64_t total = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        const uint64_t max_b = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+        if (!has_per_expert(l)) {
+            total += (uint64_t) N * max_b;
+            continue;
+        }
+        for (int64_t r = 0; r < N; ++r) {
+            const uint64_t b = (blob_bytes_at(l, ranked(l, (int) r)) + 255) / 256 * 256;
+            total += b > 0 ? b : max_b;
+        }
+    }
+    return total;
+}
+
+int64_t ExpertTier::fit_home_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const {
+    if (cap <= 0 || free_b <= room_reserve + floor_b) return 0;
+    const uint64_t kVmmHeadroom = 4ull << 20;
+    const uint64_t room = free_b - (room_reserve + floor_b);
+    const uint64_t avail_b = room > kVmmHeadroom ? room - kVmmHeadroom : 0;
+    if (cap >= n_expert_ && compact_home_bytes(n_expert_) <= avail_b) return n_expert_;
+    int64_t lo = 0, hi = std::min<int64_t>(cap, n_expert_ - 1);
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1) / 2;
+        if (compact_home_bytes(mid) <= avail_b) lo = mid;
         else hi = mid - 1;
     }
     return lo;

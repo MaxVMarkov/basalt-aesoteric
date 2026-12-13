@@ -196,6 +196,21 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
             for (int64_t k = 0; k < N; ++k) caps[(size_t) (base_lo_[(size_t) l] + k)] = tags[(size_t) k].cap;
         }
         if (any_tiered) base_cap_ = std::move(caps);
+    } else if (homes_.main > 0 && homes_.file == 0 && any_per_expert() && nb > 0) {
+        // Permanent VRAM homes with zero file spill never swap (spare_[l] = -1), so each home slot only needs
+        // its pinned expert's exact 256B-aligned blob size rather than the layer's worst-case max blob.
+        std::vector<uint64_t> caps((size_t) nb, 0);
+        for (int l = 0; l < n_layers_; ++l) {
+            const int64_t N = base_n(l);
+            const uint64_t max_b = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+            for (int64_t k = 0; k < N; ++k) {
+                const uint64_t b = (blob_bytes_at(l, ranked(l, (int) k)) + 255) / 256 * 256;
+                const uint64_t cap_b = b > 0 ? b : max_b;
+                caps[(size_t) (base_lo_[(size_t) l] + k)] = cap_b;
+                if (cap_b < max_b) any_tiered = true;
+            }
+        }
+        if (any_tiered) base_cap_ = std::move(caps);
     }
     const bool seg = s_.lend_segment > 0 && homes_.main == 0 && nb > 0 && core::vmm::supported();
     if (seg) {

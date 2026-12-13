@@ -121,8 +121,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             n = (int) std::max<int64_t>(n, fit_tiered_slots(room, reserve.copies, vram_floor, n_expert_));
         return n;
     };
-    auto main_homes_in = [&](uint64_t room) {
+    auto uniform_main_homes_in = [&](uint64_t room) {
         return slots_in(room, reserve.homes + vram_floor);
+    };
+    auto main_homes_in = [&](uint64_t room) {
+        int n = uniform_main_homes_in(room);
+        if (any_per_expert)
+            n = (int) std::max<int64_t>(n, fit_home_slots(room, reserve.homes, vram_floor, n_expert_));
+        return n;
     };
     // a held KV floor counts free up to the room each arrangement leaves for prompt workspaces and caches (kv_floor_bytes)
     const uint64_t floor_counted = std::min(s_.kv_floor_bytes, s_.kv_floor_one_conv);
@@ -130,6 +136,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         return std::min<uint64_t>(floor_counted, beside > reserve.modules ? beside - reserve.modules : 0);
     };
     int copies = copies_in(free_b + floor_credit(reserve.copies));
+    const int uniform_main_homes = uniform_main_homes_in(free_b + floor_credit(reserve.homes));
     int main_homes = main_homes_in(free_b + floor_credit(reserve.homes));
     start_floor_ = free_floor_ = vram_floor;
     if (s_.expert_cache > 0) {
@@ -137,9 +144,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         exact_per_layer_ = std::min<int64_t>(cap_per_layer_, n_expert_);   // honoured or refused (plan_ext), never trimmed
     }
     if (s_.diag_tier_vram >= 0) cap_per_layer_ = cap_per_layer_ >= 0 ? std::min<int64_t>(cap_per_layer_, s_.diag_tier_vram) : s_.diag_tier_vram;
+    int uniform_main_homes_capped = uniform_main_homes;
     if (cap_per_layer_ >= 0) {
         copies = (int) std::min<int64_t>(copies, cap_per_layer_);
         main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+        uniform_main_homes_capped = (int) std::min<int64_t>(uniform_main_homes_capped, cap_per_layer_);
     }
 
     // The second cards (model::PeerHooks): each owns a block of layers and holds that block's second-card homes, so every
@@ -210,9 +219,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     uint64_t avail = available();
     if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
         main_homes = std::min(main_homes, main_homes_in(free_b));
+        uniform_main_homes_capped = std::min(uniform_main_homes_capped, uniform_main_homes_in(free_b));
         copies = std::min(copies, copies_in(free_b));
         if (cap_per_layer_ >= 0) {
             main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+            uniform_main_homes_capped = (int) std::min<int64_t>(uniform_main_homes_capped, cap_per_layer_);
             copies = (int) std::min<int64_t>(copies, cap_per_layer_);
         }
     }
@@ -327,8 +338,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         ram_slots = ram_in();
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
-    // Compact v8 peer slots require pinned peer homes (no move_to_peer swaps), so fall back to max_blob capacity
-    // whenever experts spill to the file.
+    // Compact v8 permanent VRAM homes and peer slots require zero file spill (no home/peer swaps), so fall back to
+    // uniform max_blob capacity whenever experts spill to the file.
+    if (any_per_expert && homes_.main > 0 && homes_.file > 0 && main_homes > uniform_main_homes_capped) {
+        main_homes = uniform_main_homes_capped;
+        main_homes_ = main_homes;
+        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    }
     if (homes_.file > 0 && any_per_expert && !peers_.empty() && peer_slots > uniform_peer_slots) {
         peer_slots = uniform_peer_slots;
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
