@@ -207,6 +207,37 @@ class ServicePrompt:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
         return self._fit(ids, kwargs, max_new)
 
+    def count_input_tokens(self, messages, tools, kwargs, force=None, image_access=None) -> int:
+        """Exact input token count for /v1/chat/completions/input_tokens: renders and tokenizes identically to
+        prepare() (including image token expansion and video splicing) without storing KV or vision cache state."""
+        self.embeddings.path = None
+        kwargs = self.thinking_kwargs(kwargs)
+        access = image_access or self.image_sources
+        try:
+            media = media_of(messages)
+            images = [item["source"] for item in media if item["type"] == "image"]
+            videos = [item for item in media if item["type"] == "video"]
+            if images:
+                self._check_images(messages, images)
+            if videos:
+                self._check_videos(videos)
+            if not media:
+                text, plain, cuts = self.render_text(messages, tools, kwargs)
+                tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
+                return len(PromptText(self.tok, text + tail, plain, tail, cuts=cuts).ids())
+            results = self._encode_media(media, images, videos, access, no_cache=True)
+            spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
+            ids = self.encode_prompt(messages, tools, kwargs, spliced)
+            if force and kwargs.get("enable_thinking", True) is False:
+                ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+            if images:
+                ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
+            return len(ids)
+        finally:
+            if self.embeddings.path:
+                Path(self.embeddings.path).unlink(missing_ok=True)
+                self.embeddings.path = None
+
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
         pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]

@@ -6,6 +6,7 @@ import time
 import uuid
 
 from serve.engine.errors import ClientGone
+from serve.engine.process import CACHE_NO_STORE_KEY, CACHE_SCOPE_KEY
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
@@ -121,6 +122,10 @@ class RawRoutes:
             sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
         if stop is not None:
             sampling["stop"] = stop
+        if CACHE_SCOPE_KEY in req:
+            sampling[CACHE_SCOPE_KEY] = req[CACHE_SCOPE_KEY]
+        if req.get(CACHE_NO_STORE_KEY):
+            sampling[CACHE_NO_STORE_KEY] = True
         sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
         self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
         self._take_turn(bool(req.get("stream")), prompt=prompt)
@@ -164,12 +169,14 @@ class RawRoutes:
             d, full = tail
             stop_hit = d.get("stop_sequence")
             body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
+            cached = min(int(d.get("reused") or 0), int(d["prompt_tokens"]))
             out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
                    "model": self.svc.model,
                    "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
                                 "stop_reason": stop_hit}],
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
-                             "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
+                             "total_tokens": d["prompt_tokens"] + d["completion_tokens"],
+                             "prompt_tokens_details": {"cached_tokens": cached}}}
             return self._json(200, out)
         self._sse()
         head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
@@ -181,10 +188,12 @@ class RawRoutes:
                     head = ""
                 elif done is not None:
                     d, full = done
+                    cached = min(int(d.get("reused") or 0), int(d["prompt_tokens"]))
                     last = chunk(head + tail, finish=finish_reason(d["finish"]))
                     last["choices"][0]["stop_reason"] = d.get("stop_sequence")
                     last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
-                                     "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
+                                     "total_tokens": d["prompt_tokens"] + d["completion_tokens"],
+                                     "prompt_tokens_details": {"cached_tokens": cached}}
                     self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
                     self.wfile.write(b"data: [DONE]\n\n")
                 else:
@@ -205,6 +214,10 @@ class RawRoutes:
             raise ValueError("prompt: a string")
         max_new = int(req.get("max_length") or 0)
         sampling = self._sampling_from_raw(req, kobold=True)
+        if CACHE_SCOPE_KEY in req:
+            sampling[CACHE_SCOPE_KEY] = req[CACHE_SCOPE_KEY]
+        if req.get(CACHE_NO_STORE_KEY):
+            sampling[CACHE_NO_STORE_KEY] = True
         spec = self._request_grammar(req)
         if spec is not None:
             sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
@@ -266,14 +279,25 @@ class RawRoutes:
             pass
 
     def _tokenize(self, req):
-        """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
-        `parse_special` is false."""
-        content, parse = req.get("content"), req.get("parse_special", True)
+        """llama.cpp's /tokenize (and /basalt/private/tokenize): the model's token ids for `content` (or
+        `prompt`), special-token text read as its token unless `parse_special` is false."""
+        content = req.get("content")
+        if content is None and "prompt" in req:
+            content = req.get("prompt")
+        parse = req.get("parse_special", True)
+        add_special = req.get("add_special_tokens", req.get("add_special", False))
         if not isinstance(content, str):
             raise ValueError("content: a string")
         if not isinstance(parse, bool):
             raise ValueError("parse_special: true or false")
-        self._json(200, {"tokens": self.svc.tok.encode(content, parse_special=parse)})
+        if not isinstance(add_special, bool):
+            raise ValueError("add_special_tokens: true or false")
+        ids = self.svc.tok.encode(content, parse_special=parse)
+        if add_special:
+            bos = getattr(self.svc.tok, "bos", None)
+            if isinstance(bos, int) and bos >= 0 and (not ids or ids[0] != bos):
+                ids = [bos, *ids]
+        self._json(200, {"tokens": ids, "count": len(ids)})
 
     def _detokenize(self, req):
         """llama.cpp's /detokenize: the text of `tokens`, a list of the model's token ids."""

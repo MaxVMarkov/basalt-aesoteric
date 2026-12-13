@@ -100,7 +100,17 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
             return RamShort(avail, used, self.SLEEP_RAM_MARGIN_MIB)
         return None
 
-    def _encode_media(self, media, images, videos, image_access) -> list:
+    @staticmethod
+    def _call_vision(fn, *args, bypass: bool = False):
+        if bypass:
+            try:
+                if "no_cache" in inspect.signature(fn).parameters:
+                    return fn(*args, no_cache=True)
+            except (TypeError, ValueError):
+                pass
+        return fn(*args)
+
+    def _encode_media(self, media, images, videos, image_access, *, no_cache: bool = False) -> list:
         """The request's images and videos read and encoded into one embeddings file in prompt order
         (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
         if videos and getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
@@ -108,8 +118,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                 self.ensure_loaded()
         if videos:
             self._video_state_check()
+        bypass = bool(no_cache or getattr(self, "disable_vision_cache", False))
         try:                                            # before the fifo: a slow source must not hold the turn
-            read = iter(self.vision.read(images, image_access)) if images else iter(())
+            if images:
+                read = iter(self._call_vision(self.vision.read, images, image_access, bypass=bypass))
+            else:
+                read = iter(())
             datas, video_bytes = [], 0
             for item in media:
                 if item["type"] == "image":
@@ -139,12 +153,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                 try:
                     started = time.monotonic()
                     if not videos:
-                        self.embeddings.path, results = self.vision.encode(datas)
+                        self.embeddings.path, results = self._call_vision(self.vision.encode, datas, bypass=bypass)
                     else:
                         jobs = [(item["type"], data, None if item["type"] == "image" else
                                  {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
                                 for item, data in zip(media, datas)]
-                        self.embeddings.path, results = self.vision.encode_media(jobs)
+                        self.embeddings.path, results = self._call_vision(self.vision.encode_media, jobs, bypass=bypass)
                     ms = (time.monotonic() - started) * 1000
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)

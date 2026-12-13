@@ -13,13 +13,14 @@ from serve.engine.process_lines import request_err
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
 # system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
 SHARED_HEAD_MIN = 1024
+_UNSET = object()
 
 
 class EngineSlots:
     """ProcessEngine's slot bookkeeping around a batched run."""
 
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
-                                born: int | None = None):
+                                born: int | None = None, *, scope: str | None = None, no_store: bool = False):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background)."""
@@ -73,8 +74,8 @@ class EngineSlots:
                 cancelled = bool(cancel is not None and cancel.is_set())
                 # BDONE counts the whole slot run even when the consumer closed partway through a BT line.
                 generated = int(fields[2]) if fields and len(fields) > 2 and fields[2].isdigit() else 0
-                self._hold(slot, prompt_size + generated - 1 if prompt_size is not None and generated else 0,
-                           cancelled=cancelled)
+                held = 0 if no_store else (prompt_size + generated - 1 if prompt_size is not None and generated else 0)
+                self._hold(slot, held, cancelled=cancelled, scope=None if no_store else scope)
                 self.slot_busy[slot] = False
                 self.slot_cv.notify_all()
                 return fields
@@ -242,20 +243,29 @@ class EngineSlots:
             return (sum(1 for b in self.slot_busy if not b) >= free and
                     any(e[0] * 2 <= plen for e in self.wait_lens))
 
-    def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
+    def _hold(self, slot: int, count: int, *, cancelled: bool = False, scope=_UNSET) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
-        self.slot_held[slot] = max(0, int(count))
+        held = max(0, int(count))
+        self.slot_held[slot] = held
         self.slot_epoch[slot] += 1
+        ss = getattr(self, "slot_scope", None)
+        if ss is not None and slot < len(ss):
+            if held == 0:
+                ss[slot] = None
+            elif scope is not _UNSET:
+                ss[slot] = scope
         sc = getattr(self, "slot_cancelled", None)
         if sc is not None and slot < len(sc):
             sc[slot] = bool(cancelled)
 
-    def _solo_kept(self, slot, run_size: int, gen: list[int], *, cancelled: bool = False) -> None:
+    def _solo_kept(self, slot, run_size: int, gen: list[int], *, cancelled: bool = False,
+                   scope: str | None = None, no_store: bool = False) -> None:
         """A solo run in `slot` ended: the engine keeps its prompt (`run_size` tokens) and every token it fed (all but
         the last) there."""
         if slot is None:
             return
-        self._hold(slot, run_size + len(gen) - 1 if gen else 0, cancelled=cancelled)
+        held = 0 if no_store else (run_size + len(gen) - 1 if gen else 0)
+        self._hold(slot, held, cancelled=cancelled, scope=None if no_store else scope)
         self.slot_used[slot] = time.time()
 
     def _hold_prompt(self, ids, embeddings):
@@ -297,10 +307,10 @@ class EngineSlots:
         except (IndexError, ValueError):
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
 
-    def _meet(self, handle: int, born: int) -> list[int]:
+    def _meet(self, handle: int, born: int, scope: str | None = None) -> list[int]:
         """Per slot, the tokens of the held prompt its idle conversation covers (the engine's matching); the caller
         holds the control lines. The engine's counts of what each idle slot holds also correct ours."""
-        self._send(f"PMATCH {handle}")
+        self._send(f"PMATCH {handle} scope={scope}" if scope else f"PMATCH {handle}")
         line = self._drain_control("PMATCH", born=born)
         if line is None:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
@@ -313,6 +323,8 @@ class EngineSlots:
                 meet[b] = match
                 if not self.slot_busy[b]:
                     self.slot_held[b] = held
+                    if held == 0 and hasattr(self, "slot_scope") and b < len(self.slot_scope):
+                        self.slot_scope[b] = None
         except ValueError:
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
         return meet
@@ -322,7 +334,8 @@ class EngineSlots:
         with self.slot_cv:
             return self.waiting + len(self.admission)
 
-    def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False) -> int | None:
+    def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False, *,
+                  scope: str | None = None, no_store: bool = False) -> int | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
@@ -333,8 +346,17 @@ class EngineSlots:
         A prompt continues a slot's conversation only when it covers everything that slot holds: one that shares a
         head with a longer idle conversation saves a few tokens and would cost that conversation its K/V.
         Read-only: `claim_slot` records the choice."""
-        if pin_session and session is not None:
-            if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
+        slot_scope = getattr(self, "slot_scope", None)
+
+        def scope_ok(b: int) -> bool:
+            if no_store:
+                return False
+            if slot_scope is not None and b < len(slot_scope):
+                return slot_scope[b] == scope
+            return scope is None
+
+        if pin_session and session is not None and not no_store:
+            if any(self.slot_busy[b] and self.slot_owner.get(b) == session and scope_ok(b) for b in self.slot_order):
                 return None
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
@@ -346,12 +368,16 @@ class EngineSlots:
             return bool(cancelled and b < len(cancelled) and cancelled[b])
 
         def held_prefix(b):
+            if not scope_ok(b):
+                return 0
             # all of what the slot holds, or nothing: a prompt that shares a head with a longer idle conversation would
             # read a few tokens less and cost that conversation its K/V, so the slot holding nothing goes first
             m = meet[b]
             return m if 0 < m < size and m >= self.slot_held[b] else 0
 
         def shared_head(b):
+            if not scope_ok(b):
+                return 0
             # a start the prompt shares with a slot's idle conversation without continuing all of it (a system prompt
             # both start with, or a cancelled turn's checkpoint after the client drops the aborted reply)
             m = meet[b]
@@ -366,7 +392,7 @@ class EngineSlots:
                 return head
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
-        mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
+        mine = [b for b in free if not no_store and session is not None and self.slot_owner.get(b) == session and scope_ok(b)]
         if mine:
             top = best(mine)
             if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0:
@@ -376,10 +402,16 @@ class EngineSlots:
             return best(unowned)
         return best(mine or free)
 
-    def claim_slot(self, slot: int, session: str | None) -> None:
+    def claim_slot(self, slot: int, session: str | None, *, scope: str | None = None, no_store: bool = False) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
         keeps every slot it took: its agents' conversations may run in several at once."""
         self.slot_thread[slot] = threading.get_ident()
+        ss = getattr(self, "slot_scope", None)
+        if ss is not None and slot < len(ss):
+            ss[slot] = None if no_store else scope
+        if no_store:
+            self.slot_owner.pop(slot, None)
+            return
         if session is None:
             return
         self.slot_owner[slot] = session

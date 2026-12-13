@@ -66,6 +66,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
     }
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.mtime < b.mtime; });
     const int64_t now = basalt::platform::file_time_now();
+    const uint64_t now_mono = conversation_monotonic_ns();
     const std::string prefix = hex16(identity_) + "-";
     for (const auto& f : files) {
         const std::string path = dir_ + "/" + f.name;
@@ -98,10 +99,12 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                 const Section* ids = nullptr;
                 const Section* imgs = nullptr;
                 const Section* refs = nullptr;
+                const Section* scope_sec = nullptr;
                 for (const Section& s : e->table) {
                     if (s.kind == kIds) ids = &s;
                     if (s.kind == kImgs) imgs = &s;
                     if (s.kind == kRefs) refs = &s;
+                    if (s.kind == kScope) scope_sec = &s;
                     if (s.kind == kCheck) {
                         e->checks.push_back(s.meta[0]);
                         e->check_keys.push_back((uint64_t) s.meta[2]);
@@ -113,6 +116,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                 ok = ids && imgs && refs && ids->bytes == (uint64_t) e->head.n_ids * 4 &&
                      imgs->bytes == (uint64_t) e->head.n_imgs * sizeof(ConversationImageKey) &&
                      refs->bytes == (uint64_t) e->head.n_blocks * 8 &&
+                     (!scope_sec || scope_sec->bytes <= 256) &&
                      (int64_t) e->checks.size() == e->head.n_checks;
                 if (ok) {
                     e->ids.resize((size_t) e->head.n_ids);
@@ -128,6 +132,12 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                     parts[2] = {0, refs, refs->bytes, [&](uint64_t at, const uint8_t* p, uint64_t n) {
                                     std::memcpy(reinterpret_cast<uint8_t*>(e->blocks.data()) + at, p, n);
                                     return true; }};
+                    if (scope_sec && scope_sec->bytes > 0) {
+                        e->scope.resize((size_t) scope_sec->bytes);
+                        parts.push_back({0, scope_sec, scope_sec->bytes, [&](uint64_t at, const uint8_t* p, uint64_t n) {
+                                             std::memcpy(e->scope.data() + at, p, n);
+                                             return true; }});
+                    }
                     uint64_t read = 0;
                     size_t bad = 0;
                     const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, read_bufs_);
@@ -137,7 +147,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                     }
                     ok = end == Read::kDone;
                 }
-                ok = ok && key_of(e->ids, e->imgs, e->head.cvec != 0) == e->head.key;
+                ok = ok && key_of(e->ids, e->imgs, e->head.cvec != 0, e->scope) == e->head.key;
                 for (int64_t c : e->checks) ok = ok && c > 0 && c <= e->head.n_ids;
             }
             if (!ok) {   // fail closed: a file of this identity that does not check out is removed
@@ -150,6 +160,9 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
             }
             e->key = e->head.key;
             e->cvec = e->head.cvec != 0;
+            const int64_t age_s = now > f.mtime ? now - f.mtime : 0;
+            const uint64_t max_age_s = now_mono / 1000000000ull;
+            e->last_used_ns = (uint64_t) age_s < max_age_s ? now_mono - (uint64_t) age_s * 1000000000ull : 0;
             for (uint64_t k : e->blocks) e->refs.push_back(part_name(identity_, 'b', k));
             for (uint64_t k : e->check_keys) e->refs.push_back(part_name(identity_, 's', k));
         }
@@ -184,14 +197,17 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
 // ------------------------------------------------------------------------------------------------ matching
 
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
-                                                 const std::vector<ConversationImageKey>& images, bool cvec) const {
+                                                 const std::vector<ConversationImageKey>& images, bool cvec,
+                                                 std::string_view scope, int64_t ttl_s, uint64_t now_ns) const {
     Match best;
     if (!open_ || n < 2) return best;
+    if (ttl_s > 0 && now_ns == 0) now_ns = conversation_monotonic_ns();
     std::lock_guard<std::mutex> lk(mu_);
     uint64_t best_used = 0;
     for (size_t i = 0; i < entries_.size(); ++i) {
         const Entry& e = *entries_[i];
-        if (!e.mine || e.cvec != cvec || e.ids.empty()) continue;
+        if (!e.mine || e.cvec != cvec || e.scope != scope || e.ids.empty()) continue;
+        if (!conversation_fresh(e.last_used_ns, ttl_s, now_ns)) continue;
         // the common prefix, in bulk first
         const size_t lim = std::min(e.ids.size(), n - 1);
         size_t common = 0;
@@ -221,12 +237,15 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
 }
 
 bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                              bool cvec) const {
+                              bool cvec, std::string_view scope, int64_t ttl_s, uint64_t now_ns) const {
     if (!open_) return false;
-    const uint64_t key = key_of(ids, images, cvec);
+    const uint64_t key = key_of(ids, images, cvec, scope);
+    if (ttl_s > 0 && now_ns == 0) now_ns = conversation_monotonic_ns();
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_)
-        if (e->mine && e->key == key && e->ids == ids && e->imgs == images && e->cvec == cvec) return true;
+        if (e->mine && e->key == key && e->scope == scope && e->ids == ids && e->imgs == images && e->cvec == cvec &&
+            conversation_fresh(e->last_used_ns, ttl_s, now_ns))
+            return true;
     return false;
 }
 

@@ -53,8 +53,7 @@ Protocol (one line each):
 """
 from __future__ import annotations
 
-import os
-
+import hashlib
 import json
 import math
 import os
@@ -85,6 +84,18 @@ from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
 from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
+
+
+CACHE_SCOPE_FIELD = "strata_cache_scope"
+CACHE_RETENTION_FIELD = "prompt_cache_retention"
+CACHE_SCOPE_KEY = "_basalt_cache_scope"
+CACHE_NO_STORE_KEY = "_basalt_cache_no_store"
+_CACHE_SCOPE_DOMAIN = b"aikek-basalt-cache-v1\0"
+
+
+def hash_cache_scope(scope: str) -> str:
+    """Domain-separated digest sent to the engine as scope=<hex>; never equal to raw scope or unprefixed sha256."""
+    return hashlib.sha256(_CACHE_SCOPE_DOMAIN + scope.encode("utf-8")).hexdigest()[:32]
 
 
 # A running request whose engine prints nothing for this long is out of step: the engine is ended and the request
@@ -380,6 +391,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         # tokens each slot holds (the engine's count, kept up to date as requests end), when it was last used, and a
         # count of its changes: what a prompt's held prefix said of the slot is stale once the slot changed
         self.slot_held: list[int] = [0] * self.batch
+        self.slot_scope: list[str | None] = [None] * self.batch
         self.slot_used = [0.0] * self.batch
         self.slot_epoch = [0] * self.batch
         self.slot_cancelled = [False] * self.batch
@@ -796,8 +808,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
         sf_mode = sampling.get("script_filter")
         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk") else ""
+        scope = sampling.get(CACHE_SCOPE_KEY)
+        sck = f" scope={scope}" if isinstance(scope, str) and scope else ""
+        nsk = " no_store=1" if sampling.get(CACHE_NO_STORE_KEY) else ""
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
-            + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
+            + gram + gp + rk + sfk + sck + nsk + logprobs_key(sampling.get(LOGPROBS_KEY))
 
     @staticmethod
     def projection_key(sampling: dict) -> str:

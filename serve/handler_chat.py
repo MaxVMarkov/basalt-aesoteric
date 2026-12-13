@@ -79,6 +79,13 @@ class ChatRoutes:
             err = {"error": {"type": "server_error", "message": str(e)}}
             self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
 
+    def _openai_input_tokens(self, req):
+        """POST /v1/chat/completions/input_tokens: exact prompt token count without storing KV or vision state."""
+        messages, tools, kw = openai_to_messages(req)
+        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+        n = self.svc.count_input_tokens(messages, tools, kw, force=force, image_access=self._image_access())
+        self._json(200, {"input_tokens": n})
+
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
         try:

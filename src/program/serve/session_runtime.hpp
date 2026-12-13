@@ -106,9 +106,11 @@ public:
     std::vector<CardFacts> card_facts() override;
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
-                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false,
+                 std::string_view scope = {}, uint64_t ts_ns = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
+                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr,
+                            std::string_view scope = {}, uint64_t ts_ns = 0);
     bool writes_beside(const basalt::core::ConversationSource& src) const;
     /// Writing between the slots' windows (write_beside): the most the write goes on before they run.
     static constexpr std::chrono::milliseconds kBesideWriteGap{100};
@@ -119,7 +121,7 @@ public:
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, bool cvec, uint64_t floor, const char* what, std::string& e,
-                        bool say = true, bool* failed = nullptr);
+                        bool say = true, bool* failed = nullptr, std::string_view scope = {}, uint64_t ts_ns = 0);
     bool park_current(size_t held, int64_t kept) override;
     bool park_untiered();
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;

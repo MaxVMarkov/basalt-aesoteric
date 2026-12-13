@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.api.responses import error_body as responses_error_body
 from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
+from serve.engine.flags import flag_value
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
 from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
@@ -55,6 +56,36 @@ def page_routes(router, shared):
             props["basalt"] = {"version": str(version) if version else None,
                                "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else [])}
             self._json(200, props)
+
+        def _capabilities(self):
+            """GET /basalt/private/capabilities: serving cache & runtime capabilities contract."""
+            name = parse_qs(urlsplit(self.path).query).get("model", [None])[0]
+            svc = router.shown() if name is None else router.service_for(name)
+            if svc is None:
+                self._json(404, {"error": {"message": "model not found"}})
+                return
+            eng = svc.engine
+            max_ctx = int(getattr(eng, "max_context", 0) or getattr(eng, "known_ctx", 0)
+                          or getattr(eng, "configured_ctx", 0) or 0)
+            max_seqs = int(getattr(eng, "batch", 0) or 1)
+            spawn_args = getattr(eng, "spawn", (None, []))[1] if hasattr(eng, "spawn") else []
+            prompt_cache_val = flag_value(spawn_args, "--prompt-cache")
+            prefix_cache_enabled = prompt_cache_val != "0"
+            info = getattr(eng, "info", None)
+            if isinstance(info, dict) and "slot_cache" in info:
+                prefix_cache_enabled = bool(info["slot_cache"])
+            multimodal_disabled = bool(getattr(svc, "disable_vision_cache", False)
+                                       or getattr(svc.vision, "disable_cache", False))
+            self._json(200, {
+                "cache_policy_version": 1,
+                "cache_ttl_seconds": int(getattr(svc, "cache_ttl_seconds", 0) or 0),
+                "no_store": True,
+                "prefix_cache_enabled": bool(prefix_cache_enabled),
+                "multimodal_cache_disabled": multimodal_disabled,
+                "max_num_seqs": max_seqs,
+                "max_model_len": max_ctx,
+                "model_id": svc.model,
+            })
 
         def _control_body(self) -> bool:
             """Read the unused body before replying so the client sees no TCP reset."""

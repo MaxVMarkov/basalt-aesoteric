@@ -128,7 +128,7 @@ Flow SessionRequest::read_to(int64_t to) {
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
     if (yield_slot < 0 && geni && resumed_partial) yield_slot = runtime_.admit_slot;
-    const bool can_yield = yield_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
+    const bool can_yield = !req_no_store && yield_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
                            !rt_.bs[(size_t) yield_slot].active && rt_.session().prefill_yieldable();
     const auto yield_requested = [&] {
         std::lock_guard<std::mutex> lock(runtime_.in_mu);
@@ -139,6 +139,9 @@ Flow SessionRequest::read_to(int64_t to) {
         BSlot& sl = rt_.bs[(size_t) yield_slot];
         sl.ids.assign(ids32.begin(), ids32.begin() + at);
         sl.cached = true;
+        sl.no_store = false;
+        sl.scope = req_scope;
+        sl.last_used_ns = basalt::core::conversation_monotonic_ns();
         sl.partial = true;
         sl.partial_from0 = read_from == 0 || resumed_from0;
         sl.partial_chunk = chunk_rows;
@@ -149,6 +152,8 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.checks = runtime_.checks;
         runtime_.live = sl.ids;
         runtime_.live_imgs = sl.imgs;
+        runtime_.live_scope = sl.scope;
+        runtime_.live_ts = sl.last_used_ns;
         runtime_.live_ok = true;
         runtime_.pp_reached = at;
         yielded_at = at;
@@ -400,7 +405,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
 bool SessionRequest::yield_admission() {
     const int b = runtime_.admit_slot;
-    if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
+    if (req_no_store || !admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
     {
         std::lock_guard<std::mutex> lk(runtime_.in_mu);
         const std::string want = "BYIELD " + std::to_string(b);
@@ -416,6 +421,9 @@ bool SessionRequest::yield_admission() {
     sb.ids.assign(ids32.begin(), ids32.begin() + at);
     sb.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
     sb.cvec = runtime_.cvec_cached;
+    sb.scope = req_scope;
+    sb.last_used_ns = basalt::core::conversation_monotonic_ns();
+    sb.no_store = false;
     sb.cached = true;
     sb.partial = true;
     sb.partial_from0 = read_from == 0 || resumed_from0;
@@ -426,6 +434,8 @@ bool SessionRequest::yield_admission() {
     if (b == 0 && runtime_.slot0_solo()) {
         runtime_.live = sb.ids;
         runtime_.live_imgs = sb.imgs;
+        runtime_.live_scope = sb.scope;
+        runtime_.live_ts = sb.last_used_ns;
         runtime_.live_ok = true;
     }
     runtime_.pp_reached = std::max(runtime_.pp_reached, at);

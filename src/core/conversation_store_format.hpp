@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace basalt::core {
@@ -33,7 +34,7 @@ const char* const kExt = ".bcs";
 enum FileKind : uint32_t { kConversationFile = 0, kBlockFile = 1, kStateFile = 2 };
 
 enum Kind : uint32_t {
-    kIds = 1, kImgs = 2, kCheck = 3, kRefs = 4,
+    kIds = 1, kImgs = 2, kCheck = 3, kRefs = 4, kScope = 5,
     kGdn = 10, kPle = 11, kTails = 12, kDead = 13, kBlockPos = 14,
     kKvHead = 20, kK = 21, kV = 22, kKs = 23, kVs = 24, kPooled = 25, kKvRate = 26,
 };
@@ -119,9 +120,11 @@ struct Src {
 
 using Srcs = std::vector<Src>;
 
-uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec);
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec,
+                std::string_view scope = {});
 
-uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec);
+uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+                std::string_view scope = {});
 
 // the images of `all` that start before `tokens`
 std::vector<ConversationImageKey> imgs_below(const std::vector<ConversationImageKey>& all, int64_t tokens);
@@ -251,8 +254,10 @@ struct ConversationStore::Entry {
     uint64_t id = 0;                          ///< monotonic entry identity (stable across vector erasures)
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
+    uint64_t last_used_ns = 0;                ///< monotonic timestamp of last use (for TTL expiry)
     bool mine = true;                         ///< written under this identity (others count for the budget only)
     bool cvec = true;
+    std::string scope;                        ///< tenant/caller cache scope (empty when unscoped)
     std::vector<int32_t> ids;                 ///< live tokens
     std::vector<ConversationImageKey> imgs;   ///< live pictures
     std::vector<int64_t> checks;              ///< checkpoint lengths, in stored order
