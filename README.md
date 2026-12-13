@@ -1,5 +1,44 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+**A local DeepSeek-V4.1 & frontier MoE inference engine for NVIDIA Hopper and Blackwell GPUs (`sm_90a`, `sm_100a`, `sm_120`, `sm_121`) with unified KV pooling and RAM-streamed experts — partly what [Aesoteric](https://aesoteric.ai) uses.**
+
+This is [Aesoteric Labs'](https://aesoteric.ai) fork of [jesdga95/basalt](https://github.com/jesdga95/basalt) (v0.7.3+). On top of upstream Basalt, this fork adds:
+
+- **Hopper (`sm_90a` H200) & Datacenter Blackwell (`sm_100a` B200) support across all built-in models**: CUDA 12.8+/13.0+ builds via `-DBASALT_MODELS=all` (or `deepseek41`) with `-DCMAKE_CUDA_ARCHITECTURES=90` or `100`, porting FP8 TMA, FP8 prefill, MXFP8 MoE, NVFP4 dense/MoE MMA, and DeepSeek-V4.1 MXFP4 indexer kernels off SM120-only `kind::mxf*` instructions (with bit-exact LUT E2M1 decoders on Hopper).
+- **DeepSeek-V4.1 DFly2 speculative decoding & batched drafting**: standalone `--dfly-model` block drafter (`DS-V4.1-Flash-DFly2-B6`) alongside DSpark, plus `kSpecMax = 5` batched verification ceiling.
+- **STQ-Trellis (`v8`) memory & kernel optimizations**: compact permanent VRAM homes, skipped unused fetch scratch for 100% on-device experts, skipped STQ `ahead_bytes`, EXL3 `NWARP=6` kernels, and graceful `Refused` handling on KV VRAM reserve exhaustion.
+- **Multi-tenant KV cache isolation & TTL**: per-tenant `strata_cache_scope` isolation, `prompt_cache_retention: "none"` (`no_store`) opt-out, bounded conversation-cache TTL (`--cache-ttl-seconds`), `--disable-vision-cache`, `/basalt/private/capabilities` introspection, and private serving route aliases / token-count endpoints.
+
+> Looking for quants optimized for local uncensored serving? See [huggingface.co/aesoteric](https://huggingface.co/aesoteric). Want hosted unrestricted 1M-context inference without provisioning GPUs? Try [aesoteric.ai](https://aesoteric.ai).
+
+## Quick start (DeepSeek-V4.1-Flash STQ)
+
+Build from source (add `-DCMAKE_CUDA_ARCHITECTURES=90` for Hopper H200 or `100` for Blackwell B200; x86-64 defaults to `120` for RTX PRO 6000 / RTX 5090):
+
+```sh
+git clone https://github.com/aesoteric-labs/basalt.git && cd basalt
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=deepseek41
+cmake --build build
+uv sync
+```
+
+Download the local uncensored STQ pack (~279 GiB / ~299 GB) and start the server:
+
+```sh
+hf download aesoteric/DeepSeek-V4.1-Flash-1017-Basalt-STQ \
+  DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt --local-dir models
+
+bin/basalt serve models/DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt \
+  --alias deepseek-v4.1-flash \
+  --kv fp8 \
+  --max-context 262144 \
+  --max-running 8 \
+  --host 127.0.0.1 \
+  --port 8000
+```
+
+---
+
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM
