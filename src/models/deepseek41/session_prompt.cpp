@@ -28,10 +28,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // instead of reopening a prompt workspace just for a handful of tokens
         const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
         if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
-            if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
+            if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                 in_prompt_ = false;
-                return {model::Status::Error, err};
+                return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
             }
             return {};
         }
@@ -53,7 +53,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     }
                     if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                         in_prompt_ = false;
-                        return {model::Status::Error, err};
+                        return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
                     }
                     return {};
                 }
@@ -90,7 +90,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         std::string err;
         if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
             in_prompt_ = false;
-            return {model::Status::Error, err};
+            return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
         }
     }
     return {};
@@ -244,9 +244,7 @@ model::Result Session::kv_back(int64_t positions) {
     if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
     std::string e;
     if (ensure_positions(positions, e)) return {};
-    for (int c = 0; c < nc_; ++c)
-        if (op_[(size_t) c]->kv_pool_short()) return {model::Status::Refused, e};
-    return {model::Status::Error, e};
+    return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, e};
 }
 
 // The prompt path's workspaces and the expert tier share the card. The tier opens first; the workspaces size to
@@ -362,9 +360,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
 }
 
 model::Result Session::positions_failed(const std::string& err) {
-    for (int c = 0; c < nc_; ++c)
-        if (op_[(size_t) c]->kv_pool_short()) return prompt_no_room(err);
-    return prompt_failed(err);
+    return any_kv_pool_short() ? prompt_no_room(err) : prompt_failed(err);
 }
 
 void Session::open_prompt_path(int n_tokens) {

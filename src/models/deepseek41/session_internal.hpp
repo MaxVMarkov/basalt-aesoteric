@@ -258,6 +258,11 @@ private:
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
+    bool any_kv_pool_short() const {
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c] && op_[(size_t) c]->kv_pool_short()) return true;
+        return false;
+    }
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err);
