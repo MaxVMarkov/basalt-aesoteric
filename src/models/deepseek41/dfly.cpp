@@ -11,6 +11,7 @@
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
+#include "basalt/platform/file.hpp"
 #include "models/deepseek41/dfly_kernels.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/model.hpp"
@@ -35,6 +36,7 @@ constexpr int kFF = 2304;
 constexpr int kUsed = 3;
 constexpr int kCtxKeys = kTopK + kWindow;               // 640
 constexpr int kFullKeys = kCtxKeys + kDflyBlock;        // 646
+static_assert(kDflyDrafts <= kDsparkBlock);
 
 struct LayerWeights {
     void *wq_a = nullptr, *wq_b = nullptr, *wkv = nullptr, *wo_a = nullptr, *wo_b = nullptr;
@@ -66,7 +68,7 @@ struct ExpertJob {
 };
 
 bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n) {
-    if (std::fseek(f, (long) off, SEEK_SET) != 0) return false;
+    if (platform::fseek64(f, (int64_t) off, SEEK_SET) != 0) return false;
     return std::fread(dst, 1, n, f) == n;
 }
 
@@ -172,6 +174,16 @@ struct DflyDrafter::Impl {
         DflyCheckpoint ck;
         if (!parse_dfly_checkpoint(dir, ck, err)) return false;
         if (!dfly_validate_with_geometry(ck.cfg, main.geo(), err)) return false;
+        const int head_card = main.head_card();
+        for (int l = 0; l < ck.cfg.n_layers; ++l) {
+            const int kv_l = ck.cfg.target_kv_layers[(size_t) l];
+            const int idx_l = ck.cfg.target_index_layers[(size_t) l];
+            if (main.card_of(kv_l) != head_card || main.card_of(idx_l) != head_card) {
+                err = "dfly: target KV/index layers (" + std::to_string(kv_l) + "/" + std::to_string(idx_l) +
+                      ") must reside on the head card (adjust --gpu-share or disable --dfly-model)";
+                return false;
+            }
+        }
         cfg = ck.cfg;
 
         core::LoadPlan* reads = main.planning();
@@ -314,7 +326,7 @@ struct DflyDrafter::Impl {
                         if (f) std::fclose(f);
                 };
                 for (size_t i = 0; i < shards->size(); ++i) {
-                    fps[i] = std::fopen((*shards)[i].c_str(), "rb");
+                    fps[i] = platform::open_file_utf8((*shards)[i], "rb");
                     if (!fps[i]) {
                         std::lock_guard<std::mutex> lk(err_mu);
                         if (!failed.exchange(true)) aerr = "dfly: cannot open shard " + (*shards)[i];

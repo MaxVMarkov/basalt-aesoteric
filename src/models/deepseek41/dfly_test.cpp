@@ -224,25 +224,26 @@ void test_checkpoint_errors() {
 
     fs::remove_all(tmp, ec);
 
-    // Optional live checkpoint metadata check when real weights are present on disk
+    // Optional live checkpoint metadata check when BASALT_DFLY2_DIR is set
     const char* env_dir = std::getenv("BASALT_DFLY2_DIR");
-    const std::string real_dir =
-        env_dir && *env_dir ? std::string(env_dir) : "/home/vladimir/llm-experiments/aeso-engine-gate-20261206/dfly2-b6";
-    if (fs::exists(fs::path(real_dir) / "config.json")) {
-        std::string rerr;
-        DflyCheckpoint real_ck;
-        const bool parsed = parse_dfly_checkpoint(real_dir, real_ck, rerr);
-        if (!parsed) std::fprintf(stderr, "real checkpoint parse error: %s\n", rerr.c_str());
-        check(parsed, "real DS-V4.1-Flash-DFly2-B6 checkpoint parses and verifies all 2392 tensors");
-        if (parsed) {
-            const Geometry g = make_dsv41_geometry();
-            check(dfly_validate_with_geometry(real_ck.cfg, g, rerr), "real DFly2 config matches DS-V4.1 geometry");
-            check(real_ck.cfg.n_layers == 3 && real_ck.cfg.block_size == 6 && real_ck.cfg.mask_token_id == 128799,
-                  "real DFly2 core fields match");
-            check(real_ck.cfg.corr_source_layer == 2, "real DFly2 source_layer=-1 resolves to 2");
-            std::printf("real DFly2 checkpoint verified (%zu shards, %zu tensors, %.2f GiB GPU weights)\n",
-                        real_ck.shards.size(), real_ck.tensors.size(),
-                        (double) dfly_weight_bytes(real_ck.cfg) / (double) (1ull << 30));
+    if (env_dir && *env_dir) {
+        const std::string real_dir(env_dir);
+        if (fs::exists(fs::path(real_dir) / "config.json")) {
+            std::string rerr;
+            DflyCheckpoint real_ck;
+            const bool parsed = parse_dfly_checkpoint(real_dir, real_ck, rerr);
+            if (!parsed) std::fprintf(stderr, "real checkpoint parse error: %s\n", rerr.c_str());
+            check(parsed, "real DS-V4.1-Flash-DFly2-B6 checkpoint parses and verifies all 2392 tensors");
+            if (parsed) {
+                const Geometry g = make_dsv41_geometry();
+                check(dfly_validate_with_geometry(real_ck.cfg, g, rerr), "real DFly2 config matches DS-V4.1 geometry");
+                check(real_ck.cfg.n_layers == 3 && real_ck.cfg.block_size == 6 && real_ck.cfg.mask_token_id == 128799,
+                      "real DFly2 core fields match");
+                check(real_ck.cfg.corr_source_layer == 2, "real DFly2 source_layer=-1 resolves to 2");
+                std::printf("real DFly2 checkpoint verified (%zu shards, %zu tensors, %.2f GiB GPU weights)\n",
+                            real_ck.shards.size(), real_ck.tensors.size(),
+                            (double) dfly_weight_bytes(real_ck.cfg) / (double) (1ull << 30));
+            }
         }
     }
 }

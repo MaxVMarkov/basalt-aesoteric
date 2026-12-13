@@ -92,6 +92,8 @@ public:
     }
     /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
     virtual bool kv_pool_short() const { return false; }
+    /// Clears any stale kv_pool_short flag before a new multi-card operation.
+    virtual void clear_kv_pool_short() {}
     /// The device bytes of KV pages backing `positions` positions of this session on this card (core::PooledKv::pages_growth).
     virtual uint64_t kv_floor_bytes(int64_t positions) const { (void) positions; return 0; }
     /// The device bytes the start places on this card once a KV floor is held (ModelSession::kv_floor_after).

@@ -46,6 +46,17 @@ int main() {
     check(check_gpus({b5090}, true, 121).problem, "a 12.1 build refuses a 12.0 card");
     check(!check_gpus({spark}, true, 121).problem, "a 12.1 build takes the GB10");
     {
+        const DoctorCard h200{0, "H200", 9, 0}, b200{0, "B200", 10, 0};
+        check(!check_gpus({h200}, true, 90).problem, "a 9.0 build takes an H200");
+        const Finding f90 = check_gpus({b4090}, true, 90);
+        check(f90.problem && has(f90.text, "compute capability 9.0") && has(f90.text, "SM90"),
+              "a 9.0 build refuses an Ada card with SM90 hint");
+        check(!check_gpus({b200}, true, 100).problem, "a 10.0 build takes a B200");
+        const Finding f100 = check_gpus({b4090}, true, 100);
+        check(f100.problem && has(f100.text, "compute capability 10.0") && has(f100.text, "SM100"),
+              "a 10.0 build refuses an Ada card with SM100 hint");
+    }
+    {
         const Finding f = check_gpus({}, true, 120);
         check(f.problem && has(f.text, "no GPU is visible"), "no card visible: a problem");
     }

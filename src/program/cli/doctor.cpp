@@ -35,6 +35,16 @@ std::string quote(const std::string& in) {
 
 std::string number_or_null(unsigned long long v) { return v ? std::to_string(v) : "null"; }
 
+std::string arch_hint(int build_cc) {
+    switch (build_cc) {
+        case 90: return "an NVIDIA Hopper GPU (SM90)";
+        case 100: return "an NVIDIA Blackwell datacenter GPU (SM100)";
+        case 121: return "the integrated GPU of a DGX Spark or RTX Spark (SM121)";
+        case 120: return "an RTX 50-series or RTX PRO Blackwell card (SM120)";
+        default: return "an NVIDIA GPU of compute capability " + cc_text(build_cc / 10, build_cc % 10);
+    }
+}
+
 }  // namespace
 
 Finding check_driver(int driver_cuda, const std::string& driver_name, int need_major) {
@@ -66,12 +76,11 @@ Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_c
                  (cc_known ? cc_text(c.cc_major, c.cc_minor) : std::string("compute capability unknown")) + ")";
     }
     if (cards.empty())
-        return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): Basalt needs a Blackwell GPU of compute "
+        return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): this build needs an NVIDIA GPU of compute "
                       "capability " + need};
     if (!usable)
-        return {true, "no Blackwell GPU of compute capability " + need + " is visible (found " + found +
-                          "): this build runs on " + (build_cc == 121 ? "the integrated GPU of a DGX Spark or RTX Spark"
-                                                                       : "an RTX 50-series or RTX PRO Blackwell card")};
+        return {true, "no GPU of compute capability " + need + " is visible (found " + found +
+                          "): this build runs on " + arch_hint(build_cc)};
     return {false, found};
 }
 

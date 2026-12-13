@@ -335,6 +335,7 @@ void Session::lend_tiers(uint64_t need_bytes) {
 }
 
 bool Session::ensure_positions(int64_t positions, std::string& err) {
+    clear_kv_pool_short();
     for (int c = 0; c < nc_; ++c)
         if (!op_[(size_t) c]->ensure_positions(positions, err)) return false;
     return true;
