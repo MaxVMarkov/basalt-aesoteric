@@ -440,6 +440,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.draft_experts = o.draft_experts;
     lreq.dfly_model = o.dfly_model;
     lreq.proj_edit = o.proj_edit;
+    lreq.weight_override = o.weight_override;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.kv = o.kv;
     lreq.ple_io = o.ple_io;
