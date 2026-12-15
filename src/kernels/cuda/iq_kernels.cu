@@ -47,6 +47,7 @@
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
 #include "mx_mma.cuh"
 namespace basalt::kernels {
+#if BASALT_CUDA_CC >= 90
 #include "nvfp4_grouped_mma.cuh"
 
 namespace {
@@ -141,6 +142,7 @@ void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned
     else launch_down_stream<TY, 2>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 }  // namespace
+#endif  // BASALT_CUDA_CC >= 90
 
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 int native_grouped_gu2() { return g_gu2; }
@@ -447,7 +449,11 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const bool v1 = g_grouped_v1;
+#if BASALT_CUDA_CC >= 90
     const bool sm90 = sm90_usable((const void*) native_gu_stream_kernel<40, 2>);
+#else
+    const bool sm90 = false;
+#endif
     const bool chain = sm90 && g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents (sm_90+)
     // Small group envelopes favor the cache-resident legacy MXFP4 path. Bound the decision by the host plan's
     // capacities, including entry capacity so padded small plans with few entries still fall back.
@@ -471,11 +477,13 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #undef GU_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
+#if BASALT_CUDA_CC >= 90
     } else if (sm90 && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide && cap_groups <= kNvMaxGroups &&
                L.n_embd == 2304 && L.n_ff % 16 == 0) {
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (sm90 && !v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
+#endif
     } else
     switch (L.gu_type) {
 #define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, !v1, gu_rows2_on() && cap_entries <= 16, mxfp4_cpasync); break;
@@ -528,13 +536,16 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (g_exp_phase == 1) return;
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
+#if BASALT_CUDA_CC >= 90
     // The streamed NVFP4 down kernel uses a different reduction order. Mixed experts keep the per-entry order.
     if (sm90 && !v1 && !g_old_kernels && L.d_type == GGML_TYPE_NVFP4 && L.gu_type == L.d_type &&
         cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
         down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else if (sm90 && !v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
-    } else switch (L.d_type) {
+    } else
+#endif
+    switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain, mxfp4_cpasync); break;
         D_FMTS(DOWN_CASE)
 #undef DOWN_CASE

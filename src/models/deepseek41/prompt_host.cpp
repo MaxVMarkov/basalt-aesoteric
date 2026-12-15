@@ -37,17 +37,32 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
     if (count == 0) return true;
     if (count > (size_t) share_rows) return false;
     std::vector<void*> dst(count);
-    std::vector<const void*> src(count);
+    std::vector<void*> src(count);
     std::vector<size_t> bytes(count, n * sizeof(float));
     for (size_t i = 0; i < count; ++i) {
         dst[i] = hrows + i * n;
-        src[i] = x + (size_t) tokens[i] * n;
+        src[i] = const_cast<float*>(x + (size_t) tokens[i] * n);
     }
+    const auto st = (cudaStream_t) stream;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     size_t first = 0;
-    const auto st = (cudaStream_t) stream;
     const cudaError_t submitted = cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), count, &attr, &first, 1, st);
+#elif defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t first = 0;
+    size_t fail_idx = 0;
+    const cudaError_t submitted =
+        cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), count, &attr, &first, 1, &fail_idx, st);
+#else
+    cudaError_t submitted = cudaSuccess;
+    for (size_t i = 0; i < count; ++i) {
+        submitted = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyDeviceToHost, st);
+        if (submitted != cudaSuccess) break;
+    }
+#endif
     // Drain even on a failed submission before the caller can reuse the shared pinned rows.
     const cudaError_t completed = cudaStreamSynchronize(st);
     return submitted == cudaSuccess && completed == cudaSuccess;

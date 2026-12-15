@@ -67,7 +67,7 @@ constexpr int g_dec_gy = 24;
 // Whether the current device and the stream kernel's compiled image both support sm_90+ programmatic dependent
 // launches and TMA/mbarrier stream stages; an sm_89 (-DPEER_ADA=ON) or sm_86/sm_80 (-DPEER_AMPERE=ON) peer card
 // takes plain launches and the tile kernels.
-bool sm90_usable(const void* func) {
+inline bool sm90_usable(const void* func) {
     static std::atomic<int> ok[64];   // per device: 0 unknown, 1 yes, 2 no
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
