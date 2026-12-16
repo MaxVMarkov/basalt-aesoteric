@@ -41,6 +41,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (!v.empty() && v.back() / K == p / K) unique_tok = false;
         v.push_back(p);
     }
+    record_route_hist(il, by);
     struct ActiveExp {
         int e = 0;
         int64_t pos = 0;

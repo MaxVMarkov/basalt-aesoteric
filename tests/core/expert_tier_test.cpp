@@ -153,6 +153,7 @@ int main() {
                 tier.pump(-1, core::ExpertTier::kAllPieces);
                 model.look(l, id);
             }
+            tier.settle();
             if (tier.hits() != model.hits) {
                 std::fprintf(stderr, "k=%d: token %d: tier %lld hits, rule %lld\n", k, t, (long long) tier.hits(), (long long) model.hits);
                 CHECK(false);
@@ -276,8 +277,8 @@ int main() {
                     tier.promote(l, lk);
                     tier.pump(-1, core::ExpertTier::kAllPieces);
                 }
+                tier.settle();
             }
-            tier.settle();
         };
         if (ok) {
             run(400);

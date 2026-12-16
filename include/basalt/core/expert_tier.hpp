@@ -238,16 +238,21 @@ public:
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
     void shrink();
-    void grow();
+    void grow(const float* hist = nullptr);
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
-    void grow_start();
+    void grow_start(const float* hist = nullptr);
     bool grow_finish();
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
-    /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
-    /// copied before it returns. Homes stay.
+    /// more): empty, or with `restore` holding the experts the lend took off the card (or top-`hist` when a prefill
+    /// routing histogram is provided), copied before it returns. Homes stay.
     void lend_all();
-    bool reclaim(std::string& err, bool restore = false);
+    bool reclaim(std::string& err, bool restore = false, const float* hist = nullptr);
+    /// Warms dynamic VRAM slots from a prefill routing histogram `hist` ([n_layers * n_expert], layer-major): fills
+    /// any empty dynamic slots synchronously via batched H2D DMA, optionally replaces cold (`looks_ == 0`) occupied
+    /// dynamic slots with strictly hotter pinned RAM experts (queued asynchronously on `copy_stream_` when
+    /// `async_swaps` is true), and seeds `looks_` up to `kLookCap / 2` for prompt-hot experts. No-op when frozen.
+    void warm_from_hist(const float* hist, int64_t len, bool async_swaps = false);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
@@ -268,9 +273,10 @@ public:
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
 
-    /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
-    /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the
-    /// routing history, as if every copy had landed at the window's start.
+    /// Called before each token or window. Copies queued during earlier windows land layer by layer before each layer's
+    /// lookup (`pump`): H2D-only copy promotions are reaped non-blockingly once their DMA event completes (except under
+    /// file-spill `reads_` where landing stays synchronous to protect RAM eviction), while home swaps and peer moves
+    /// synchronize before lookup. Use `--diag-tier-frozen` when strict placement determinism is required.
     void begin_token(int n_tokens = 1);
     /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
     /// ExpertTierSpec::victim_half_life; the slots keep their experts).
@@ -299,8 +305,9 @@ public:
     /// core::policy::kPeerGapPieces exchange pieces on the second card's bus), after the next launches went out (the next
     /// layer's head; at the window's end, its output), so they do not take the host memory's bandwidth from the CPU's
     /// share and the bus copies of a layer's misses. A copy queued after them on another stream (a layer's bus fetch)
-    /// waits for one piece at most. With `layer` >= 0 (called before the layer's lookup) that layer's queued copies first
-    /// go out whole and land.
+    /// waits for one piece at most. With `layer` >= 0 and `pieces` == 0 (called before the layer's lookup), completed
+    /// H2D-only promotions are reaped non-blockingly while home swaps, peer moves, and file-spill promotions finish and
+    /// land synchronously; with `pieces` > 0, `layer`'s queued copies issue as well before landing.
     void mark_gap(cudaStream_t main);
     void pump(int layer, int pieces);
     /// `layer`'s queued copies (promotions, second card moves) go out whole once `ev` (an event of any card) is reached:
@@ -450,8 +457,9 @@ private:
         int64_t in_mark = -1;   ///< the second card's mark behind its last piece
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
-    /// the main card's and the second card's.
-    void issue(int layer, int pieces);
+    /// the main card's and the second card's. With `swaps_only`, only home-swap entries (`p.out >= 0`) and peer moves
+    /// for `layer` are issued; H2D-only copy promotions stay queued for background gap pumps.
+    void issue(int layer, int pieces, bool swaps_only = false);
     void issue_peer(int layer, int pieces);
     /// The copies queued for `layer` (or every layer) land: the experts take their places.
     void land(int layer);
@@ -482,11 +490,12 @@ private:
     std::vector<std::vector<int32_t>> recall_;
     void recall(int layer, int64_t lo, int64_t n);
     bool recalled() const;
-    /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
-    /// the copies (a placement the next lookup sees whatever the timing).
-    bool restore(bool ranked_too);
-    void restore_enqueue(bool ranked_too);
+    /// Fills each layer's empty slots with top-`hist` (when non-null), then `recall_`, then with `ranked_too` the
+    /// profile's order, and waits for the copies (a placement the next lookup sees whatever the timing).
+    bool restore(bool ranked_too, const float* hist = nullptr);
+    void restore_enqueue(bool ranked_too, const float* hist = nullptr);
     bool bulk_place(int layer, int e);
+    void flush_bulk();
     bool base_ready();
     bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
@@ -513,8 +522,13 @@ private:
     /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
+    /// With `defer_copy` (non-home, `whole`, not `later`), claims the slot and returns its event in `*out_event` so the
+    /// caller can submit a batched H2D transfer via `copy_blobs_h2d` and record the event after it.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
-                  bool later = false);
+                  bool later = false, bool defer_copy = false, int* out_event = nullptr);
+    /// Tightest-fitting empty, non-busy dynamic slot of `layer` with capacity >= `need_bytes` (`base_` only when
+    /// `homes_.main == 0`, plus `ext_` when open), or -1.
+    int32_t empty_slot_for(int layer, uint64_t need_bytes) const;
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
@@ -586,6 +600,7 @@ private:
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
+    std::vector<uint8_t> inflight_;         ///< [layer * n_expert + e] 1 while a copy into a main-card slot is queued or pending
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
@@ -596,6 +611,9 @@ private:
         int32_t slot = -1;
     };
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
+    std::vector<void*> bulk_dsts_;          ///< staged destinations for batched H2D submission via copy_blobs_h2d
+    std::vector<const void*> bulk_srcs_;    ///< staged host sources for batched H2D submission
+    std::vector<size_t> bulk_sizes_;        ///< staged byte sizes for batched H2D submission
     bool base_zero_pending_ = false;        ///< base arena zeroed on stream 0, not yet synced against copy_stream_
     bool ext_zero_pending_ = false;         ///< ext_ arena memset queued on copy_stream_ awaiting sync
     bool bulk_submit_failed_ = false;

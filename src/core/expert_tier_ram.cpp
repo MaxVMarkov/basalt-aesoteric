@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/dma_batch.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -620,7 +621,8 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
         const int64_t n = base_shares ? base_n(l) : n_each;
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
-            if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
+            const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (!pinned(l, e) || res_[idx] >= 0 || inflight_[idx] != 0) continue;
             if (!bulk_place(l, e)) {
                 if (sized) continue;
                 break;
@@ -628,6 +630,7 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
             ++placed;
         }
     }
+    flush_bulk();
 }
 
 bool ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
