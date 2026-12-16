@@ -186,6 +186,7 @@ private:
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads` (or overridden in place).
     bool load(core::LoadPlan& reads, bool ple_ram, const std::string& weight_override, std::string& err);
+    void free_dense_slabs();
     /// Loads and uploads `--proj-edit` bases onto every active compute card.
     bool load_proj_edit_device(const std::string& path, std::string& err);
 
@@ -193,6 +194,8 @@ private:
     CacheFormat cache_format_ = CacheFormat::Fp8;
     Pack pack_;
     model::ModelDesc desc_;
+    std::array<void*, 2> dense_slab_{nullptr, nullptr};
+    std::array<int, 2> dense_slab_dev_{-1, -1};
     std::map<std::string, DevTensor> dev_;
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
