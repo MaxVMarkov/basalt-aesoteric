@@ -253,15 +253,17 @@ class TestProcessEngineScopeAndSlots(unittest.TestCase):
         eng.alive = lambda: True
 
         valid_scope = "a" * 32
-        eng.lines.put("PMATCH 7 500:500 0:0\n")
-        meet = eng._meet(7, 1, scope=valid_scope)
+        eng.lines.put("PMATCH 7 500:500:turn 0:0\n")
+        meet, turns = eng._meet(7, 1, scope=valid_scope)
         self.assertEqual(sent[-1], f"PMATCH 7 scope={valid_scope}")
         self.assertEqual(meet, [500, 0])
+        self.assertEqual(turns, {0})
 
         eng.lines.put("PMATCH 8 0:500 0:0\n")
-        meet2 = eng._meet(8, 1, scope=None)
+        meet2, turns2 = eng._meet(8, 1, scope=None)
         self.assertEqual(sent[-1], "PMATCH 8")
         self.assertEqual(meet2, [0, 0])
+        self.assertEqual(turns2, set())
 
     def test_malformed_scope_rejected_by_sampling_keys_and_meet(self):
         eng = self._bare_engine(2)

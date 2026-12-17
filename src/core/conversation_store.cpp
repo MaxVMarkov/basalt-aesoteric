@@ -196,6 +196,18 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
 
 // ------------------------------------------------------------------------------------------------ matching
 
+void ConversationStore::each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f,
+                                      std::string_view scope, int64_t ttl_s, uint64_t now_ns) const {
+    if (!open_) return;
+    if (ttl_s > 0 && now_ns == 0) now_ns = conversation_monotonic_ns();
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_) {
+        if (!e->mine || e->cvec != cvec || e->scope != scope || !e->imgs.empty() || e->ids.empty()) continue;
+        if (!conversation_fresh(e->last_used_ns, ttl_s, now_ns)) continue;
+        f(e->ids);
+    }
+}
+
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
                                                  const std::vector<ConversationImageKey>& images, bool cvec,
                                                  std::string_view scope, int64_t ttl_s, uint64_t now_ns) const {

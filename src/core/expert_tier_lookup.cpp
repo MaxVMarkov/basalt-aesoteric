@@ -57,6 +57,8 @@ void ExpertTier::apply(const PeerMove& m) {
 // synchronizing home-swaps (`p.out >= 0`), peer moves, and file-spill (`reads_.is_open()`) promotions so `read_misses()`
 // never overwrites a pinned RAM slot while an H2D copy is still reading from it.
 void ExpertTier::land(int layer) {
+    finish_bulk();
+    if (tier_failed_) return;
     const bool sync_h2d = reads_.is_open();
     issue(layer, 0, /*swaps_only=*/!sync_h2d);
     size_t keep = 0;
@@ -103,6 +105,7 @@ void ExpertTier::land(int layer) {
 }
 
 void ExpertTier::land_all() {
+    finish_bulk();
     issue(-1, kAllPieces);
     for (const Pending& p : pending_) {
         if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
@@ -145,6 +148,7 @@ void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     land(layer);
+    if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
     if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
@@ -181,7 +185,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.host[i] = blob_of(layer, e);
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
-            ++(pinned(layer, e) && !lk.reading[i] ? ram_hits_ : file_hits_);
+            ++(core::policy::file_lookup(pinned(layer, e), lk.reading[i]) ? file_hits_ : ram_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
         }
@@ -190,8 +194,8 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
 }
 
 std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    int dev = device_;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
     std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes())}};
     for (const auto& p : peers_)
         if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
@@ -228,6 +232,10 @@ void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint3
 
 ExpertTier::Source ExpertTier::locate(int layer, int e) const {
     Source r;
+    if (tier_failed_) {
+        if (pinned(layer, e)) r.pinned = blob_of(layer, e);
+        return r;
+    }
     const int32_t s = res_[(size_t) layer * n_expert_ + e];
     if (s >= 0) {
         r.dev = slot_ptr(s);
@@ -243,8 +251,14 @@ const uint8_t* ExpertTier::host_blob(int layer, int e) const {
     return nullptr;
 }
 
+const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
+    return pinned(layer, e) ? blob_of(layer, e) : nullptr;
+}
+
 bool ExpertTier::all_on_main() const {
-    if (n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty()) return false;
+    if (tier_failed_ || n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty() || !bulk_pending_.empty() ||
+        ext_zero_pending_)
+        return false;
     const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
     if (slots() < (int64_t) total || res_.size() < total) return false;
     for (size_t i = 0; i < total; ++i)
@@ -776,12 +790,18 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     int far_started = 0;
     const int bank = fetch_scratch_bank_;
     uint64_t scratch_off = 0;
+    struct FetchItem {
+        int lk_idx = -1;
+        int expert = -1;
+        int32_t slot = -1;
+        int event = -1;
+        const uint8_t* orig_host = nullptr;
+    };
     void* h2d_dst[kMaxK];
     const void* h2d_src[kMaxK];
     size_t h2d_bytes[kMaxK];
-    int h2d_events[kMaxK];
+    FetchItem h2d_items[kMaxK];
     size_t n_h2d = 0;
-    size_t n_h2d_ev = 0;
     for (int idx = 0; idx < n_ord && left > 0; ++idx) {
         const int i = order[idx];
         --left;
@@ -802,16 +822,17 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         } else {
             int32_t slot = -1;
             int ev = -1;
+            const uint8_t* const orig_host = lk.host[i];
             if (admit)
-                slot = claim(layer, lk.experts[i], lk.host[i], fetch_stream_, false, /*whole=*/true, /*later=*/false,
+                slot = claim(layer, lk.experts[i], orig_host, fetch_stream_, false, /*whole=*/true, /*later=*/false,
                              /*defer_copy=*/true, &ev);
             if (slot >= 0) {
                 const uint8_t* dst = slot_ptr(slot);
                 h2d_dst[n_h2d] = const_cast<uint8_t*>(dst);
-                h2d_src[n_h2d] = lk.host[i];
+                h2d_src[n_h2d] = orig_host;
                 h2d_bytes[n_h2d] = (size_t) e_bytes;
+                h2d_items[n_h2d] = {i, lk.experts[i], slot, ev, orig_host};
                 ++n_h2d;
-                h2d_events[n_h2d_ev++] = ev;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;
                 ++started;
@@ -820,8 +841,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 if (scratch_off + aligned > fetch_scratch_bank_bytes_) continue;
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
                 h2d_dst[n_h2d] = dst;
-                h2d_src[n_h2d] = lk.host[i];
+                h2d_src[n_h2d] = orig_host;
                 h2d_bytes[n_h2d] = (size_t) e_bytes;
+                h2d_items[n_h2d] = {i, lk.experts[i], -1, -1, orig_host};
                 ++n_h2d;
                 scratch_off += aligned;
                 lk.dev[i] = dst;
@@ -841,11 +863,66 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0);
             fetch_scratch_released_[bank] = false;
         }
-        if (const cudaError_t ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, n_h2d, fetch_stream_, /*background=*/false);
-            ce != cudaSuccess) {
+        const cudaError_t ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, n_h2d, fetch_stream_, /*background=*/false);
+        if (ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier fetch layer %d copy: %s", layer, cudaGetErrorString(ce));
+            (void) cudaStreamSynchronize(fetch_stream_);
+            const size_t base = (size_t) layer * (size_t) n_expert_;
+            for (size_t k = 0; k < n_h2d; ++k) {
+                const FetchItem& it = h2d_items[k];
+                lk.dev[it.lk_idx] = nullptr;
+                lk.host[it.lk_idx] = it.orig_host;
+                lk.fetched[it.lk_idx] = false;
+                ++cpu_;
+                --fetched_;
+                --started;
+                if (it.slot >= 0) {
+                    if (it.event >= 0) {
+                        std::erase_if(pending_, [&](const Pending& p) {
+                            return p.slot == it.slot && p.event == it.event;
+                        });
+                        free_events_.push_back(it.event);
+                    }
+                    owner_[(size_t) it.slot] = -1;
+                    busy_[(size_t) it.slot] = 0;
+                    inflight_[base + (size_t) it.expert] = 0;
+                    if (const cudaError_t zero = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(it.slot)), 0,
+                            (size_t) slot_cap(layer, it.slot), fetch_stream_); zero != cudaSuccess) {
+                        basalt::log::error(s_.area.c_str(), "tier fetch rollback zero: %s", cudaGetErrorString(zero));
+                        tier_failed_ = true;
+                    }
+                }
+            }
+            if (const cudaError_t drain = cudaStreamSynchronize(fetch_stream_); drain != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier fetch rollback sync: %s", cudaGetErrorString(drain));
+                tier_failed_ = true;
+            }
+            fetch_scratch_used_ = false;
+        } else {
+            for (size_t k = 0; k < n_h2d; ++k) {
+                const FetchItem& it = h2d_items[k];
+                if (it.event < 0) continue;
+                if (const cudaError_t re = cudaEventRecord(events_[(size_t) it.event], fetch_stream_);
+                    re != cudaSuccess) {
+                    basalt::log::error(s_.area.c_str(), "tier fetch layer %d event: %s", layer, cudaGetErrorString(re));
+                    const size_t base = (size_t) layer * (size_t) n_expert_;
+                    std::erase_if(pending_, [&](const Pending& p) {
+                        return p.slot == it.slot && p.event == it.event;
+                    });
+                    free_events_.push_back(it.event);
+                    owner_[(size_t) it.slot] = -1;
+                    busy_[(size_t) it.slot] = 0;
+                    inflight_[base + (size_t) it.expert] = 0;
+                    lk.dev[it.lk_idx] = nullptr;
+                    lk.host[it.lk_idx] = it.orig_host;
+                    lk.fetched[it.lk_idx] = false;
+                    ++cpu_;
+                    --fetched_;
+                    --started;
+                    tier_failed_ = true;
+                }
+            }
         }
-        for (size_t k = 0; k < n_h2d_ev; ++k) cudaEventRecord(events_[(size_t) h2d_events[k]], fetch_stream_);
     }
     if (started) {
         cudaEventRecord(fetch_ev_, fetch_stream_);

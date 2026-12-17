@@ -777,6 +777,17 @@ int run_conversation_cache_test() {
             check(acct.bytes() == 0 && acct.slot_bytes() == 0 && acct.slot_size() == 0,
                   "scope: put_slot/take byte accounting exact after live.scope propagation");
         }
+        {
+            // take_spilled(ttl_s, now_ns) drops expired entries before they can be persisted to disk.
+            ConversationCache sp(1 << 20, 2);
+            sp.set_spill(true);
+            check(sp.put(scoped_img({1, 2, 3}, "aaaa1111", t0)), "spill-ttl: park expired entry");
+            check(sp.put(scoped_img({4, 5, 6}, "bbbb2222", t0 + 50000000000ull)), "spill-ttl: park fresh entry");
+            sp.evict_until_fits([&] { return sp.size() == 0; });
+            const auto kept = sp.take_spilled(60, t0 + 70000000000ull);
+            check(kept.size() == 1 && kept[0].scope == "bbbb2222",
+                  "spill-ttl: take_spilled drops expired entry and keeps fresh entry");
+        }
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
     return 0;

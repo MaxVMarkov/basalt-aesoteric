@@ -45,6 +45,9 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
                 match = cl;
         }
         out[b].match = match;
+        out[b].turn = !media && match > 0 && match < out[b].held &&
+                      (basalt::core::conversation_keeps_latest_turn(cks, match) ||
+                       basalt::core::conversation_keeps_anchor(cks, match));
     }
     return out;
 }
@@ -107,7 +110,8 @@ void Runtime::prompt_command(const std::string& cmd) {
     }
     std::string reply = "PMATCH " + std::to_string((unsigned long long) handle);
     for (const SlotMeet& m : slot_meets(p.ids, p.media, scope))
-        reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held);
+        reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held) +
+                 (m.turn ? ":turn" : "");
     std::printf("%s\n", reply.c_str());
     std::fflush(stdout);
 }

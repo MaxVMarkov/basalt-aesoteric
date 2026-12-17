@@ -2,14 +2,14 @@
 
 **A local DeepSeek-V4.1 & frontier MoE inference engine for NVIDIA Ampere (`sm_86` for `deepseek41`), Hopper (`sm_90a`), and Blackwell (`sm_100a`, `sm_120`, `sm_121`) GPUs with unified KV pooling and RAM-streamed experts — partly what [Aesoteric](https://aesoteric.ai) uses.**
 
-This is [Aesoteric Labs'](https://aesoteric.ai) fork of [jesdga95/basalt](https://github.com/jesdga95/basalt) (v0.7.3+). On top of upstream Basalt, this fork adds:
+This is [Aesoteric Labs'](https://aesoteric.ai) fork of [jesdga95/basalt](https://github.com/jesdga95/basalt) (v0.8.0+). On top of upstream Basalt, this fork adds:
 
 - **NVIDIA Ampere (`sm_86`) support for `deepseek41`** ([`#11`](https://github.com/aesoteric-labs/basalt/pull/11)): run `DeepSeek-V4.1` natively on Ampere cards (e.g. `RTX A6000`, `RTX 3090`; single GPU, `split`, or multi-GPU `peer`) via `-DBASALT_MODELS=deepseek41 -DCMAKE_CUDA_ARCHITECTURES=86`, with bit-exact PRMT LUT decoders (`E4M3`/`E2M1`), non-cluster indexer/GDN ports, and emulated `MXFP8` MMA.
 - **Runtime FP32 `--proj-edit` hook for `deepseek41`** ([`#12`](https://github.com/aesoteric-labs/basalt/pull/12)): apply low-rank output-projection edits (`y' = y - s B (B^T y)`) from uncompressed `.npz` or `.safetensors` files live in FP32 after `attn_output_b` and `ffn_down_shexp` across prefill, decode, and single/`peer`/`split` GPU modes — zero double-quantization noise while keeping `.basalt` packs read-only on disk.
 - **Load-time `--weight-override` for `deepseek41`** ([`#13`](https://github.com/aesoteric-labs/basalt/pull/13)): stream full-rank dense `.safetensors` overrides (single file or sorted directory; `F32`/`F16`/`BF16`/`F8_E4M3` sources targeting `Q8_0`/`Q6_K`/`BF16`/`F16`/`F32` dense tensors) directly into VRAM at load time with zero inference overhead while keeping `.basalt` packs read-only.
 - **Hopper (`sm_90a` H200) & Datacenter Blackwell (`sm_100a` B200) support across all built-in models**: CUDA 12.8+/13.0+ builds via `-DBASALT_MODELS=all` (or `deepseek41`) with `-DCMAKE_CUDA_ARCHITECTURES=90` or `100`, porting FP8 TMA, FP8 prefill, MXFP8 MoE, NVFP4 dense/MoE MMA, and DeepSeek-V4.1 MXFP4 indexer kernels off SM120-only `kind::mxf*` instructions (with bit-exact LUT E2M1 decoders on Hopper).
 - **DeepSeek-V4.1 DFly2 speculative decoding & batched drafting**: standalone `--dfly-model` block drafter (`DS-V4.1-Flash-DFly2-B6`) alongside DSpark, plus `kSpecMax = 5` batched verification ceiling.
-- **STQ-Trellis (`v8`) memory & kernel optimizations**: compact permanent VRAM homes, skipped unused fetch scratch for 100% on-device experts, skipped STQ `ahead_bytes`, EXL3 `NWARP=6` kernels, and graceful `Refused` handling on KV VRAM reserve exhaustion.
+- **STQ-Trellis (`v8`) memory, DMA & decode optimizations** ([`#15`](https://github.com/aesoteric-labs/basalt/pull/15), [`#16`](https://github.com/aesoteric-labs/basalt/pull/16)): verify-graph PDL on `sm_90a+` decode kernels, contiguous dense VRAM slab, batched/non-blocking `ExpertTier` H2D DMA, prefill-warmed cache seeding, compact permanent VRAM homes, skipped unused fetch scratch for 100% on-device experts, skipped STQ `ahead_bytes`, EXL3 `NWARP=6` kernels, and graceful `Refused` handling on KV VRAM reserve exhaustion.
 - **Multi-tenant KV cache isolation & TTL**: per-tenant `strata_cache_scope` isolation, `prompt_cache_retention: "none"` (`no_store`) opt-out, bounded conversation-cache TTL (`--cache-ttl-seconds`), `--disable-vision-cache`, `/basalt/private/capabilities` introspection, and private serving route aliases / token-count endpoints.
 
 > Looking for quants optimized for local uncensored serving? See [huggingface.co/aesoteric](https://huggingface.co/aesoteric). Want hosted unrestricted 1M-context inference without provisioning GPUs? Try [aesoteric.ai](https://aesoteric.ai).
@@ -51,7 +51,7 @@ on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integra
 (Arm64, sm_121), with what does not fit in VRAM
 (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
 
-<p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
+<p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
 
 **Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
 
@@ -87,31 +87,41 @@ uv sync                                 # .venv with the packages uv.lock pins, 
 Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
 
 ```sh
-git clone https://github.com/jesdga95/basalt && cd basalt
+git clone https://github.com/jesdga95/basalt
+cd basalt
 cmake --workflow --preset release       # every model: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
 ```
 
 Optional, to build only some models:
 
 ```sh
-cmake --preset release -DBASALT_MODELS=qwen4exp && cmake --build --preset release
+cmake --preset release -DBASALT_MODELS=qwen4exp
+cmake --build --preset release
 ```
 
 The preset builds with Ninja on Linux and with Visual Studio on Windows, so no Developer prompt is needed. A build of
 some models only, the tests, or a generator of your own: [building](docs/building.md).
 
 Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
-its fix, and `basalt serve` runs the same checks before it starts:
+its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
+run time — `cublas64_13.dll` and `cublasLt64_13.dll` — beside `basalt.exe` or on `PATH`; `doctor` names the cuBLAS DLL
+it could not load:
 
 ```sh
 bin/basalt doctor
 ```
 
+On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
+
 This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
 
 ```sh
-hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
+uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
 ```
+
+`uv tool run` runs the Hugging Face CLI in a separate Python environment. If CMake fetched `uv` during a source build,
+replace `uv` in the command with the executable path printed after `made by` in the configure output. Quote the path if it
+contains spaces. In PowerShell, use `& "<path-to-uv.exe>" tool run ...`.
 
 Put the settings in `basalt_config.json`:
 
@@ -144,6 +154,7 @@ $body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the w
 ```
 
 See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
+The server's own API reference is at `/openapi.json`, rendered as Swagger UI at `/docs` and ReDoc at `/redoc` ([api](docs/api.md)).
 
 ## Models
 
@@ -175,7 +186,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 ## Documentation
 
 - **About:** [what Basalt is and who makes it](docs/about.md).
-- **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
+- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [documents](docs/configuration/documents.md),
   [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).

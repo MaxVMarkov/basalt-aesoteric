@@ -32,8 +32,44 @@ uint64_t staged_stride(const ExpertLayer& e) {
     return (e.blob_bytes + unit - 1) / unit * unit;
 }
 
+bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream) const {
+    const size_t count = tokens.size();
+    if (count == 0) return true;
+    if (count > (size_t) share_rows) return false;
+    std::vector<void*> dst(count);
+    std::vector<void*> src(count);
+    std::vector<size_t> bytes(count, n * sizeof(float));
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = hrows + i * n;
+        src[i] = const_cast<float*>(x + (size_t) tokens[i] * n);
+    }
+    const auto st = (cudaStream_t) stream;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t first = 0;
+    const cudaError_t submitted = cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), count, &attr, &first, 1, st);
+#elif defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t first = 0;
+    size_t fail_idx = 0;
+    const cudaError_t submitted =
+        cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), count, &attr, &first, 1, &fail_idx, st);
+#else
+    cudaError_t submitted = cudaSuccess;
+    for (size_t i = 0; i < count; ++i) {
+        submitted = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyDeviceToHost, st);
+        if (submitted != cudaSuccess) break;
+    }
+#endif
+    // Drain even on a failed submission before the caller can reuse the shared pinned rows.
+    const cudaError_t completed = cudaStreamSynchronize(st);
+    return submitted == cudaSuccess && completed == cudaSuccess;
+}
+
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows, (void*) engram_rows})
+    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -48,7 +84,8 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         all_stq = all_stq && is_stq;
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    share_rows = (int) ((prefillp::kAheadPairs + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
+    // The CPU takes at most as many rows as there are pinned experts. Each distinct input serves at least one row.
+    share_rows = std::min(g.n_expert, prefillp::kShareRows);
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;
@@ -62,7 +99,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
               pin(stage[0], stage_cap * slot, kPortable) &&
               pin(stage[1], stage_cap * slot, kPortable) &&
-              pin(hx, (size_t) share_rows * n * 4, kPortable) && pin(hrows, (size_t) prefillp::kShareRows * n * 4, kMapped);
+              pin(hrows, (size_t) share_rows * n * sizeof(float), kMapped);
     act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
     if (!ok || !act) {
         cudaGetLastError();

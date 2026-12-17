@@ -206,8 +206,12 @@ void Session::images_done() {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
             if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-            t->grow();
+            t->grow_start();
         }
+    }
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->grow_finish();
     }
 }
 
@@ -356,7 +360,11 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
         if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-        t->grow();
+        t->grow_start();
+    }
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(e)) t->grow_finish();
     }
     return {status, err};
 }
@@ -423,13 +431,14 @@ void Session::close_prompt_path(bool reset_prompt, bool warm_for_decode) {
             prefill_->close_split_shares();
             if (warm_for_decode) prefill_->clear_route_hist();
         }
-        if (warm_for_decode) {
-            for (int c = 0; c < nc_; ++c) {
-                if (hists[(size_t) c].empty()) continue;
-                core::OnDevice here(cs_[(size_t) c].dev);
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
+            if (!tc) continue;
+            tc->release_peer_reduce();
+            if (warm_for_decode && !hists[(size_t) c].empty()) {
                 cudaStreamSynchronize(stream_on(c));   // prefill reads of resident slots finish before background swaps overwrite them
-                if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e))
-                    tc->warm_from_hist(hists[(size_t) c].data(), (int64_t) hists[(size_t) c].size(), /*async_swaps=*/true);
+                tc->warm_from_hist(hists[(size_t) c].data(), (int64_t) hists[(size_t) c].size(), /*async_swaps=*/true);
             }
         }
         return;
@@ -440,12 +449,19 @@ void Session::close_prompt_path(bool reset_prompt, bool warm_for_decode) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
         if (!tc) continue;
+        tc->release_peer_reduce();
         const float* hist = (warm_for_decode && !hists[(size_t) c].empty()) ? hists[(size_t) c].data() : nullptr;
-        const int64_t hist_len = (int64_t) hists[(size_t) c].size();
         if (!tc->reclaim(e, /*restore=*/warm_for_decode, hist))
             basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-        tc->grow(hist);
-        if (hist) tc->warm_from_hist(hist, hist_len, /*async_swaps=*/true);
+        tc->grow_start(hist);
+    }
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
+        if (!tc) continue;
+        tc->grow_finish();
+        if (warm_for_decode && !hists[(size_t) c].empty())
+            tc->warm_from_hist(hists[(size_t) c].data(), (int64_t) hists[(size_t) c].size(), /*async_swaps=*/true);
     }
 }
 

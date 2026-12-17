@@ -154,7 +154,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core
     basalt::platform::release_free_heap();
     if (capture_admit(need, floor, &why)) return true;
     // Physical-pressure eviction can also drop idle slots, but never the retained reuse buffers.
-    if (!why.may_admit_after_reclaim(conversations->evictable_bytes() + conversations->slot_bytes())) {
+    if (!why.may_admit_after_reclaim(conversations->evictable_bytes())) {
         if (verdict) *verdict = why;
         return false;
     }
@@ -167,7 +167,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core
         [&] {
             // spilling keeps an evicted park in RAM until the disk tier takes it, and only the RAM guard drains that
             // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
-            for (auto& sc : conversations->take_spilled())
+            for (auto& sc : conversations->take_spilled(o.conversation_cache_ttl_s))
                 if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec, sc.scope) &&
                     disk.put(std::move(sc), disk_queue_cap()))
                     ++handed;
