@@ -170,7 +170,7 @@ bool SessionRuntime::park_idle_slot(int b) {
                 }
                 bytes = image.bytes();
                 conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
-                for (auto& sc : conversations->take_spilled())
+                for (auto& sc : conversations->take_spilled(o.conversation_cache_ttl_s))
                     if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec, sc.scope)) disk.put(std::move(sc), disk_queue_cap());
             }
         } catch (const std::bad_alloc&) {

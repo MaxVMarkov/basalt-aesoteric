@@ -319,7 +319,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         avail = available();
         if (unified && core::device_memory(-1, free_b, total_b, why)) {
             main_homes = std::min(main_homes, main_homes_in(free_b));
-            if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+            tiered_main_homes_capped = std::min(tiered_main_homes_capped, tiered_main_homes_in(free_b));
+            if (cap_per_layer_ >= 0) {
+                main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+                tiered_main_homes_capped = (int) std::min<int64_t>(tiered_main_homes_capped, cap_per_layer_);
+            }
         }
         // and they read through the OS file cache, which keeps its floor beside the reserve (the ring holds a prompt's
         // reads, so only the layers count)
@@ -365,6 +369,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (any_per_expert && homes_.main > 0 && homes_.file > 0 && main_homes > tiered_main_homes_capped) {
         main_homes = tiered_main_homes_capped;
         main_homes_ = main_homes;
+        if (unified) ram_slots = ram_in();
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
     if (homes_.file > 0 && any_per_expert && !peers_.empty() && peer_slots > uniform_peer_slots) {

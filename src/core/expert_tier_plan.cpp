@@ -224,33 +224,79 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
     const bool has_dynamic = homes_.main == 0 || ext_per_layer_ > 0;
     if (has_dynamic && !(async_swaps && reads_.is_open())) {
         constexpr size_t kBatchCap = 256;
+        struct WarmItem {
+            int layer = 0;
+            int expert = 0;
+            int32_t slot = -1;
+            int event = -1;
+        };
         std::vector<void*> dsts;
         std::vector<const void*> srcs;
         std::vector<size_t> sizes;
-        std::vector<int> async_events;
+        std::vector<WarmItem> batch;
+        std::vector<WarmItem> sync_batch;
         bool any_copied = false;
+        bool submit_failed = false;
+        auto rollback_items = [&](const std::vector<WarmItem>& items) {
+            if (items.empty()) return;
+            for (const WarmItem& it : items) {
+                const size_t base = (size_t) it.layer * (size_t) n_expert_;
+                res_[base + (size_t) it.expert] = -1;
+                owner_[(size_t) it.slot] = -1;
+                busy_[(size_t) it.slot] = 0;
+                inflight_[base + (size_t) it.expert] = 0;
+                if (it.event >= 0) {
+                    std::erase_if(pending_, [&](const Pending& p) {
+                        return p.slot == it.slot && p.event == it.event;
+                    });
+                    free_events_.push_back(it.event);
+                }
+                if (const cudaError_t zero = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(it.slot)), 0,
+                        (size_t) slot_cap(it.layer, it.slot), copy_stream_); zero != cudaSuccess) {
+                    basalt::log::error(s_.area.c_str(), "tier warm rollback zero: %s", cudaGetErrorString(zero));
+                    tier_failed_ = true;
+                }
+            }
+            if (const cudaError_t drain = cudaStreamSynchronize(copy_stream_); drain != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier warm rollback sync: %s", cudaGetErrorString(drain));
+                tier_failed_ = true;
+            }
+        };
         auto flush = [&] {
             if (dsts.empty()) return;
-            if (const cudaError_t ce = core::copy_blobs_h2d(dsts.data(), srcs.data(), sizes.data(), dsts.size(),
-                                                            copy_stream_, /*background=*/async_swaps);
-                ce != cudaSuccess) {
+            const cudaError_t ce = core::copy_blobs_h2d(dsts.data(), srcs.data(), sizes.data(), dsts.size(),
+                                                        copy_stream_, /*background=*/async_swaps);
+            if (ce != cudaSuccess) {
                 basalt::log::error(s_.area.c_str(), "tier warm copy: %s", cudaGetErrorString(ce));
-            }
-            if (async_swaps) {
-                for (int ev : async_events) cudaEventRecord(events_[(size_t) ev], copy_stream_);
-                async_events.clear();
+                submit_failed = true;
+                rollback_items(batch);
+            } else if (async_swaps) {
+                std::vector<WarmItem> ev_failed;
+                for (const WarmItem& it : batch) {
+                    if (const cudaError_t re = cudaEventRecord(events_[(size_t) it.event], copy_stream_);
+                        re != cudaSuccess) {
+                        basalt::log::error(s_.area.c_str(), "tier warm event: %s", cudaGetErrorString(re));
+                        submit_failed = true;
+                        ev_failed.push_back(it);
+                    }
+                }
+                if (!ev_failed.empty()) rollback_items(ev_failed);
+                if (ev_failed.size() < batch.size()) any_copied = true;
+            } else {
+                sync_batch.insert(sync_batch.end(), batch.begin(), batch.end());
+                any_copied = true;
             }
             dsts.clear();
             srcs.clear();
             sizes.clear();
-            any_copied = true;
+            batch.clear();
         };
         const size_t max_async_total = async_swaps ? std::min<size_t>(free_events_.size() / 2, (size_t) n_layers_ * 4) : 0;
         const size_t max_async_layer =
             async_swaps && max_async_total > 0 ? std::max<size_t>(1, max_async_total / (size_t) n_layers_) : 0;
         size_t total_async = 0;
         std::vector<int32_t> cands;
-        for (int l = 0; l < n_layers_; ++l) {
+        for (int l = 0; l < n_layers_ && !submit_failed; ++l) {
             if (async_swaps && (total_async >= max_async_total || free_events_.empty())) break;
             const size_t base = (size_t) l * (size_t) n_expert_;
             const float* const hrow = hist + base;
@@ -267,6 +313,7 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
             const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
             size_t layer_async = 0;
             for (int32_t e : cands) {
+                if (submit_failed) break;
                 if (async_swaps && (layer_async >= max_async_layer || total_async >= max_async_total || free_events_.empty()))
                     break;
                 const float he = hrow[(size_t) e];
@@ -306,6 +353,8 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
                 const int32_t o = owner_[(size_t) best_s];
                 res_[base + (size_t) o] = -1;
                 owner_[(size_t) best_s] = e;
+                busy_[(size_t) best_s] = 1;
+                inflight_[base + (size_t) e] = 1;
                 ++tick_;
                 stamp_[base + (size_t) e] = tick_;
                 uint8_t* dst = const_cast<uint8_t*>(slot_ptr(best_s));
@@ -313,26 +362,33 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
                 srcs.push_back(blob_of(l, e));
                 sizes.push_back((size_t) need);
                 if (async_swaps) {
-                    busy_[(size_t) best_s] = 1;
-                    inflight_[base + (size_t) e] = 1;
                     const int ev = free_events_.back();
                     free_events_.pop_back();
                     pending_.push_back({l, e, best_s, ev, -1, -1});
-                    async_events.push_back(ev);
+                    batch.push_back({l, e, best_s, ev});
                     ++layer_async;
                     ++total_async;
                 } else {
-                    res_[base + (size_t) e] = best_s;
+                    batch.push_back({l, e, best_s, -1});
                 }
                 if (dsts.size() >= kBatchCap) flush();
             }
         }
         flush();
-        if (any_copied) {
-            if (async_swaps) {
-                (void) cudaStreamQuery(copy_stream_);   // submit background warm DMA immediately for Token 1 overlap
-            } else if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess) {
-                basalt::log::error(s_.area.c_str(), "tier warm sync: %s", cudaGetErrorString(ce));
+        if (async_swaps) {
+            if (any_copied) (void) cudaStreamQuery(copy_stream_);   // submit background warm DMA immediately for Token 1 overlap
+        } else if (!sync_batch.empty()) {
+            const cudaError_t ce = cudaStreamSynchronize(copy_stream_);
+            if (ce != cudaSuccess) basalt::log::error(s_.area.c_str(), "tier warm sync: %s", cudaGetErrorString(ce));
+            if (ce == cudaSuccess && !submit_failed) {
+                for (const WarmItem& it : sync_batch) {
+                    const size_t base = (size_t) it.layer * (size_t) n_expert_;
+                    res_[base + (size_t) it.expert] = it.slot;
+                    busy_[(size_t) it.slot] = 0;
+                    inflight_[base + (size_t) it.expert] = 0;
+                }
+            } else {
+                rollback_items(sync_batch);
             }
         }
     }

@@ -846,7 +846,16 @@ public:
 
     /// With spilling on, what make_room evicts waits in take_spilled() for the tier below (the disk) instead of going.
     void set_spill(bool on) { spill_ = on; }
-    std::vector<SavedConversation> take_spilled() { return std::exchange(spilled_, {}); }
+    std::vector<SavedConversation> take_spilled(int64_t ttl_s = 0, uint64_t now_ns = 0) {
+        std::vector<SavedConversation> out = std::exchange(spilled_, {});
+        if (ttl_s > 0 && !out.empty()) {
+            if (now_ns == 0) now_ns = conversation_monotonic_ns();
+            std::erase_if(out, [&](const SavedConversation& sc) {
+                return !conversation_fresh(sc.last_used_ns, ttl_s, now_ns);
+            });
+        }
+        return out;
+    }
 
     // Drop the parked entries an outgoing conversation (its live tokens and checkpoint chain) supersedes:
     // the same conversation a turn back, whose DEEPEST checkpoint the outgoing chain still holds, so all it adds

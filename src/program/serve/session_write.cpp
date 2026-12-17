@@ -351,7 +351,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     }
     report_conversations();
-    for (auto& s : conversations->take_spilled())
+    for (auto& s : conversations->take_spilled(o.conversation_cache_ttl_s))
         if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec, s.scope)) disk.put(std::move(s), disk_queue_cap());
     return true;
 }

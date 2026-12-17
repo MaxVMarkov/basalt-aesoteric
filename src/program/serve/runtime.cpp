@@ -250,7 +250,7 @@ void Runtime::start_guard() {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
         size_t to_disk = 0;
-        for (auto& sc : conversations->take_spilled())
+        for (auto& sc : conversations->take_spilled(o.conversation_cache_ttl_s))
             if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec, sc.scope) &&
                 disk.put(std::move(sc), disk_queue_cap()))
                 ++to_disk;
@@ -310,7 +310,7 @@ void Runtime::shed_if_low() {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
         size_t to_disk = 0;
-        for (auto& sc : conversations->take_spilled())
+        for (auto& sc : conversations->take_spilled(o.conversation_cache_ttl_s))
             if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec, sc.scope) &&
                 disk.put(std::move(sc), disk_queue_cap()))
                 ++to_disk;
@@ -336,7 +336,7 @@ bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admiss
     const auto beat = [] { basalt::core::progress_beat(); };
     // what holds RAM beside the parked conversations: the K/V kept for the next park, the images on their way to disk
     (void) conversations->take_reuse();
-    for (auto& sc : conversations->take_spilled())
+    for (auto& sc : conversations->take_spilled(o.conversation_cache_ttl_s))
         if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec, sc.scope)) disk.put(std::move(sc), disk_queue_cap());
     disk.flush(beat);
     const auto moved = basalt::core::conversation_cache_to_store(
