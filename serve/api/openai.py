@@ -113,7 +113,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             c = progress_chunk() if reading else None
             if c is not None:
                 yield c
-            yield None
+            else:
+                yield chunk({})    # a real chunk: a client's idle timer counts events, not SSE comments
         elif kind == "logprobs":
             channel, entry, index = x
             if channel == "content":

@@ -172,8 +172,10 @@ Flow Request::restore() {
     }
     if (!in_slot) runtime_.solo_draft_back(true);   // when a request in another slot ended before it gave them back
     runtime_.solo_busy = !in_slot;
-    // slot 0 is the solo session: what an idle slot 0 holds is the live conversation, in place
-    if (runtime_.slot0_solo() && !in_slot && !runtime_.bs.empty() && runtime_.bs[0].cached && !runtime_.bs[0].active) {
+    // slot 0 is the solo session: what an idle slot 0 holds is the live conversation, in place -- unless a
+    // cancelled read left it uncached, when only its checkpoints (valid prefixes of the prompt) remain
+    if (runtime_.slot0_solo() && !in_slot && !runtime_.bs.empty() && !runtime_.bs[0].active &&
+        (runtime_.bs[0].cached || !runtime_.bs[0].checks.empty())) {
         BSlot& s0 = runtime_.bs[0];
         if (!s0.no_store) {
             own_partial = same_partial(s0);
@@ -255,6 +257,21 @@ Flow Request::restore() {
     parked = !req_no_store ? runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec, req_scope,
                                                           runtime_.o.conversation_cache_ttl_s, match_now_ns)
                            : basalt::core::ConversationCache::Match{};
+    // diagnostic: why a long prompt did not resume as far as it could have (checks lost or prompt changed)
+    if ((int64_t) ids.size() >= 32768) {
+        int64_t best_ck = 0, div = -1;
+        for (const ConvCheckpoint& c : runtime_.checks) {
+            size_t i = 0;
+            while (i < c.ids.size() && i < ids.size() && c.ids[i] == ids[i]) ++i;
+            if ((int64_t) i > best_ck) {
+                best_ck = (int64_t) i;
+                div = i < c.ids.size() && i < ids.size() ? (int64_t) i : -1;
+            }
+        }
+        std::string d = div >= 0 ? (", best checkpoint diverges at " + std::to_string(div)) : "";
+        basalt::log::warn("basalt serve", "resume: prompt %lld, parked %lld, best checkpoint %lld%s",
+                          (long long) ids.size(), (long long) parked.tokens, (long long) best_ck, d.c_str());
+    }
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
     in_live = parked.live;
@@ -615,6 +632,7 @@ Flow Request::restore() {
     runtime_.pp_total = n;
     runtime_.pp_from = read_from;
     runtime_.pp_reached = read_from;
+    runtime_.pp_next_check = read_from + prompt_cache_every();   // the first stride of this read
     runtime_.pp_t0 = r0;
     prompt_parts_reset();
     // the cells past this request's room hold nothing it reads (the outgoing conversation is parked by now):

@@ -689,7 +689,9 @@ class Turns(Base):
                       headers={"Content-Type": "application/json"})
             r = c.getresponse()
             self.assertEqual(r.status, 200)
-            self.assertEqual(r.fp.readline(), b": keep-alive\n")
+            beat = r.fp.readline()                          # a real chunk: a client's idle timer counts events
+            self.assertTrue(beat.startswith(b"data: {"), beat)
+            self.assertEqual(json.loads(beat[6:])["choices"][0]["delta"], {})
             self.engines["A"].release.set()
             body = r.read().decode()
             c.close()
@@ -815,9 +817,14 @@ class FailedLoad(Base):
                 c.request("POST", path, body=json.dumps({**ROUTES[path], "model": "B", "stream": True}).encode(),
                           headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
                 conns.append((path, c, c.getresponse()))
-            for _, _, r in conns:
+            for path, _, r in conns:
                 self.assertEqual(r.status, 200)
-                self.assertEqual(r.fp.readline(), b": keep-alive\n")
+                beat = r.fp.readline()
+                if path == "/v1/chat/completions":          # a real chunk: a client's idle timer counts events
+                    self.assertTrue(beat.startswith(b"data: {"), beat)
+                    self.assertEqual(json.loads(beat[6:])["choices"][0]["delta"], {})
+                else:
+                    self.assertEqual(beat, b": keep-alive\n")
             self.engines["A"].release.set()
             first.join(10)
             for path, c, r in conns:

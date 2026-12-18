@@ -102,6 +102,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             prefill_->progress = r.progress;
             prefill_->live = r.live;
             prefill_->stop = r.stop;
+            prefill_->chunk_done = r.chunk_done;
             tap_rows_ = 0;
             tap_features();
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n)) {
@@ -749,12 +750,15 @@ void Session::tap_features() {
             feat_ev_ready_[(size_t) card] = true;
         }
     };
-    prefill_->chunk_done = [this](int T, int64_t pos0, std::string& err) {
+    // the request's own hook (a checkpoint at each stride) runs after the features are handed over
+    const auto read_hook = std::move(prefill_->chunk_done);
+    prefill_->chunk_done = [this, read_hook](int T, int64_t pos0, std::string& err) {
         staged_ = false;
         feat_pos0_ = pos0 + T - tap_rows_;
         feat_n_ = tap_rows_;
         tap_rows_ = 0;
-        return flush_features(pos0 + T, err);
+        if (!flush_features(pos0 + T, err)) return false;
+        return read_hook ? read_hook(T, pos0, err) : true;
     };
 }
 

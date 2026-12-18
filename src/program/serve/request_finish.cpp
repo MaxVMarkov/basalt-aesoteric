@@ -93,6 +93,11 @@ Flow Request::complete() {
             }
         }
     }
+    // A cancelled read in a batch slot keeps nothing: `cont` is false, so the slot's bookkeeping is not written,
+    // and the chain a leave restores is the solo conversation's. Park the read's deepest checkpoint in the RAM
+    // tier here, before the slot is left, so a retry resumes from it whichever slot it lands in.
+    if (cancelled && in_slot && yielded_at < 0 && runtime_.o.prompt_cache > 0)
+        runtime_.park_current(0, 0);
     const DoneCounts dc = done_counts();
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel
     // stopped it part-way
@@ -276,7 +281,9 @@ Flow Request::complete() {
                 sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
                 sb.idle_busy = runtime_.busy_now();
                 sb.idle_wall = Clock::now();
-                if (sb.cached) sb.checks = std::move(runtime_.checks);
+                // a cancelled read leaves the session between chunks, so `cached` stays false -- but its checkpoints
+                // are still valid prefixes of the prompt, and the next request for it resumes from the longest one
+                if (sb.cached || cancelled) sb.checks = std::move(runtime_.checks);
                 if (sb.cached && !slot_draft_keep(slot_b)) {
                     runtime_.err.clear();
                     sb.cached = false;

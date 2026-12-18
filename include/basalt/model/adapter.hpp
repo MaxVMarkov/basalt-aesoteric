@@ -174,6 +174,9 @@ struct PrefillRequest {
     std::function<void(int)> progress;   ///< optional: called with the tokens of this request read so far
     std::function<void(int)> live;       ///< optional: an estimate of the same, from a driver thread, inside a chunk
     std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
+    /// Optional: a chunk of T tokens at pos0 has run and its state is synchronized; a saved checkpoint there
+    /// resumes the rest of the prompt.  False with err fails the read.
+    std::function<bool(int T, int64_t pos0, std::string& err)> chunk_done;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true

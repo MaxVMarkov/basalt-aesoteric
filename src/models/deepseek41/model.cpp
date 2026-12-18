@@ -295,7 +295,12 @@ bool DsModel::load(core::LoadPlan& plan, const std::string& ple_io, uint64_t ple
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
         } else {
-            if (!engram_->open(e.path, e.file_offset, e.rows, 256, ple_row_cache, err, e.row_bytes, ple_direct))
+            // local env knobs for the row cache (--ple-row-cache is the engine flag; the 8047/8052 launchers set these)
+            uint64_t cache_rows = ple_row_cache;
+            uint32_t inflight = 256;
+            if (const char* v = std::getenv("BASALT_PLE_ROW_CACHE")) cache_rows = std::strtoull(v, nullptr, 10);
+            if (const char* v = std::getenv("BASALT_PLE_INFLIGHT")) inflight = (uint32_t) std::strtoul(v, nullptr, 10);
+            if (!engram_->open(e.path, e.file_offset, e.rows, inflight, cache_rows, err, e.row_bytes, ple_direct))
                 return false;
             basalt::log::info("basalt deepseek41", "Engram table: %s I/O, row cache %llu rows (%.1f MiB max)",
                               engram_->bypasses_cache() ? "direct" : "buffered",

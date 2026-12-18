@@ -284,7 +284,14 @@ Flow SessionRequest::read_to(int64_t to) {
                 live_ms_ = ms;
                 progress_line("PL", base + k);
             };
-            pr.stop = [this] { return runtime_.halted(); };
+            pr.stop = [this] {
+                if (!runtime_.halted()) return false;
+                // a client that gave up (Qoder's 60 s) is not a reason to lose the read: with the conversation
+                // cache on, finish it (capped) and park the conversation -- the retry resumes from the full
+                // cache instead of reading ~100K again.  A real stop still ends it at once (--prompt-cache 0,
+                // RAM critical, the engine's input gone, or STRATA_SERVE_FINISH_READ_S=0)
+                return !finish_read_on_halt();
+            };
             basalt::model::PrefillYield give_way;
             pr.chunk_rows = (int) resumed_chunk;
             if (can_yield) {
@@ -293,6 +300,29 @@ Flow SessionRequest::read_to(int64_t to) {
                 };
                 pr.yield = &give_way;
             }
+            // the read reports each chunk it completes and keeps a checkpoint every prompt_cache_every() tokens: a
+            // request cancelled mid-read leaves the next one a prefix to resume from
+            pr.chunk_done = [this](int T, int64_t pos0, std::string& ce) -> bool {
+                const int64_t done = pos0 + T;
+                runtime_.pp_reached = done;
+                if (runtime_.o.prompt_cache > 0 && done >= runtime_.pp_next_check) {
+                    if (!rt_.checkpoint_at(done, ConvCheckpoint::kPeriodic, ids)) {
+                        // the engine refuses a save whose rows are short of the last layers (a read resumes in
+                        // place after a cancel, so its stop can still be the previous read's); that is not a
+                        // reason to lose the read - skip this checkpoint and go on
+                        static const char* const kShort = "left short by a prompt read";
+                        if (runtime_.err.find(kShort) != std::string::npos) {
+                            basalt::log::warn("basalt serve", "periodic checkpoint at %lld skipped: %s",
+                                              (long long) done, runtime_.err.c_str());
+                        } else {
+                            ce = runtime_.err;
+                            return false;
+                        }
+                    }
+                    runtime_.pp_next_check = done + prompt_cache_every();
+                }
+                return true;
+            };
             const auto start = end < text_end ? Clock::now() : Clock::time_point{};
             // beside running slots the chunk reads while their windows go on (read_beside); alone, or a chunk shorter than
             // the model reads beside, it reads at once and the windows run after it
@@ -310,7 +340,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 return park_prompt(give_way.chunk_rows);
             }
             if (beside && r.ok()) progress_line("PP", end);
-            if (r.ok() && !runtime_.halted()) {
+            if (r.ok() && (!runtime_.halted() || (at + 1 < (int64_t) ids.size() && finish_read_on_halt()))) {
                 at = end;
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
@@ -359,7 +389,9 @@ Flow SessionRequest::read_to(int64_t to) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::error;
         }
-        if (runtime_.halted()) {
+        // a read ends at a turn boundary too: a halted client keeps it going to the END of the prompt (the
+        // next part reads in a new call), so the parked conversation carries every prefix
+        if (runtime_.halted() && !(at + 1 < (int64_t) ids.size() && finish_read_on_halt())) {
             // STOP, EOF and critical RAM are otherwise silent: say which one ended the read
             basalt::log::info("basalt serve", "a prompt read was halted: stop %d, stdin lost %d, ram %d",
                               (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stop.load());

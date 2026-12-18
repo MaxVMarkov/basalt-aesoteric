@@ -69,6 +69,17 @@ using Clock = std::chrono::steady_clock;
 using ImgKey = basalt::core::ConversationImageKey;
 using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 
+// --serve: a prompt read keeps a checkpoint every this many fresh tokens (the read's own chunk), so a request
+// cancelled mid-read leaves the next one a prefix to resume from; --prompt-cache 0 turns it off.
+// STRATA_SERVE_CHECKPOINT_EVERY overrides the stride (a client that retries every ~10 s outruns 16384)
+inline int64_t prompt_cache_every() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_SERVE_CHECKPOINT_EVERY");
+        return e != nullptr ? std::max<int64_t>((int64_t) 1024, std::atoll(e)) : (int64_t) 16384;
+    }();
+    return v;
+}
+
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);

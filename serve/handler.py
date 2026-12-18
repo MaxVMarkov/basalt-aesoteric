@@ -305,7 +305,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         beat = time.monotonic()
                         try:
                             self._sse()
-                            self.wfile.write(b": keep-alive\n\n")
+                            self._beat()
                             self.wfile.flush()
                         except OSError:
                             raise ClientGone from None
@@ -314,6 +314,17 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         def _split_page(self, origin) -> bool:
             """On the API listener of split ports: `origin` is this server's own page, on the web port."""
             return surface == "api" and page_origin(origin, self.headers.get("Host"), shared.host_names, web_port)
+
+        def _beat(self) -> None:
+            """A keep-alive that resets a client's idle timer: a chat completion gets a real empty-delta chunk, since
+            SSE comments do not count as events for every client."""
+            if self.path.startswith("/v1/chat/completions") and getattr(self, "live", None) is not None:
+                e = {"id": self.live.id, "object": "chat.completion.chunk",
+                     "created": getattr(self, "chat_created", int(time.time())), "model": self.svc.model,
+                     "choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
+                self.wfile.write(b"data: " + json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+            else:
+                self.wfile.write(b": keep-alive\n\n")
 
         def _cors(self):
             """CORS headers, only for /v1/* and a listed origin or, with split ports, the server's own page."""
