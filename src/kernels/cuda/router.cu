@@ -204,6 +204,13 @@ struct SelectScratch {
     float thr;
     int n;
     float sel[16];
+    // the quota prior's scratch: the exact selection and the held candidates outside it
+    float sel_b[16];
+    int sel_id[16];
+    float cand_s[kMaxExpert];
+    float cand_b[kMaxExpert];
+    int cand_id[kMaxExpert];
+    int ncand;
 };
 
 // Stage: one token, one thread per expert. An expert's rank counts the experts ahead of it (higher biased score, or
@@ -293,6 +300,132 @@ __global__ void router_select_kernel(const float* logits, const float* __restric
     const int t = blockIdx.x;
     router_select_token<kPrior>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate, ids + (size_t) t * k,
                                 weights + (size_t) t * k, sh, held, prior);
+}
+
+// --route-prior with a quota (RouterArgs::prior_budget / prior_max_swaps): the exact top-k is taken first; a held expert
+// outside it replaces an unheld selected one only in greedy order of the smallest score gap, while the gaps' sum stays
+// within the budget (at most max_swaps replacements, one gap below prior_max), and the weights stay the unbiased scores
+// of the final chosen, normalised as the plain router does.
+__device__ void router_select_token_quota(const float* logits, const float* __restrict__ bias, int n_expert,
+                                          int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
+                                          SelectScratch& sh, const ResidentTabs& held, float prior_max, float budget,
+                                          int max_swaps, int tail_rank) {
+    const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = n_expert >> 5;
+    float s = score(logits[e], gate);
+    float b = bias ? s + bias[e] : s;
+    if (isnan(b)) { b = -INFINITY; s = 0.f; }
+    float m = b;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) sh.wmax[warp] = m;
+    if (e == 0) { sh.n = 0; sh.ncand = 0; }
+    __syncthreads();
+    if (warp == 0) {
+        if (nw < k) {
+            if (lane == 0) sh.thr = -INFINITY;
+        } else if (lane < nw) {
+            const float v = sh.wmax[lane];
+            int r = 0;
+            for (int j = 0; j < nw; ++j) r += (sh.wmax[j] > v) | ((sh.wmax[j] == v) & (j < lane));
+            if (r == k - 1) sh.thr = v;
+        }
+    }
+    __syncthreads();
+    const bool cand = nw < k || b >= sh.thr;
+    if (nw < k) {
+        sh.lb[e] = b;
+        sh.le[e] = e;
+        if (e == 0) sh.n = n_expert;
+    } else if (cand) {
+        const int i = atomicAdd(&sh.n, 1);
+        if (i < kMaxExpert) { sh.lb[i] = b; sh.le[i] = e; }
+    }
+    __syncthreads();
+    if (cand) {
+        int rank = 0;
+        for (int j = 0; j < sh.n; ++j) rank += (sh.lb[j] > b) | ((sh.lb[j] == b) & (sh.le[j] < e));
+        if (rank < k) {
+            sh.sel[rank] = s;
+            sh.sel_b[rank] = b;
+            sh.sel_id[rank] = e;
+        }
+    }
+    __syncthreads();
+    if (held.held(e)) {
+        bool in = false;
+        for (int r = 0; r < k; ++r) in = in || sh.sel_id[r] == e;
+        if (!in) {
+            const int i = atomicAdd(&sh.ncand, 1);
+            if (i < kMaxExpert) { sh.cand_id[i] = e; sh.cand_b[i] = b; sh.cand_s[i] = s; }
+        }
+    }
+    __syncthreads();
+    if (e == 0) {
+        const int nc = sh.ncand < kMaxExpert ? sh.ncand : kMaxExpert;
+        float spent = 0.f;
+        int swaps = 0;
+        unsigned u_done = 0;
+        while (swaps < max_swaps) {
+            float best_gap = prior_max;
+            int bu = -1, bc = -1;
+            for (int r = tail_rank; r < k; ++r) {
+                if (u_done & (1u << r)) continue;
+                if (held.held(sh.sel_id[r])) continue;
+                const float sb = sh.sel_b[r];
+                for (int c = 0; c < nc; ++c) {
+                    const float cb = sh.cand_b[c];
+                    if (cb == -INFINITY) continue;
+                    const float gap = sb - cb;
+                    if (gap < best_gap) { best_gap = gap; bu = r; bc = c; }
+                }
+            }
+            if (bu < 0) break;
+            if (spent + best_gap > budget) break;
+            u_done |= 1u << bu;
+            sh.sel_id[bu] = sh.cand_id[bc];
+            sh.sel[bu] = sh.cand_s[bc];
+            sh.sel_b[bu] = sh.cand_b[bc];
+            sh.cand_b[bc] = -INFINITY;
+            spent += best_gap;
+            ++swaps;
+        }
+        for (int r = 0; r < k; ++r) ids[r] = sh.sel_id[r];
+        if (gate == 2) {   // softmax over the chosen logits, the largest first
+            float sum = 0.f;
+            for (int r = 0; r < k; ++r) sum += expf(sh.sel[r] - sh.sel[0]);
+            for (int r = 0; r < k; ++r) weights[r] = expf(sh.sel[r] - sh.sel[0]) / sum * scale;
+        } else {
+            float sum = 0.f;
+            for (int r = 0; r < k; ++r) sum += sh.sel[r];
+            if (isfinite(sum)) {
+                const float denom = sum + 1e-20f;
+                for (int r = 0; r < k; ++r) weights[r] = sh.sel[r] / denom * scale;
+            } else {
+                int n_inf = 0;
+                for (int r = 0; r < k; ++r) n_inf += isinf(sh.sel[r]);
+                if (n_inf > 0) {
+                    const float w_inf = scale / (float) n_inf;
+                    for (int r = 0; r < k; ++r) weights[r] = isinf(sh.sel[r]) ? w_inf : 0.f;
+                } else {
+                    double dsum = 0.0;
+                    for (int r = 0; r < k; ++r) dsum += (double) sh.sel[r];
+                    const double denom = dsum + 1e-20;
+                    for (int r = 0; r < k; ++r) weights[r] = (float) ((double) sh.sel[r] / denom) * scale;
+                }
+            }
+        }
+    }
+}
+
+__global__ void router_select_quota_kernel(const float* logits, const float* __restrict__ bias, int n_expert,
+                                           int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
+                                           ResidentTabs held, float prior_max, float budget, int max_swaps, int tail_rank) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ SelectScratch sh;
+    const int t = blockIdx.x;
+    router_select_token_quota(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate, ids + (size_t) t * k,
+                              weights + (size_t) t * k, sh, held, prior_max, budget, max_swaps, tail_rank);
 }
 
 // G gate rows per block for n_embd == 2304 (576 float4s = 2 * 256 + 64) with PDL overlap: a block reads its tokens'
@@ -520,9 +653,18 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
-    if (a.prior > 0.0f && a.held.n > 0)
-        launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, a.prior);
+    if (a.prior > 0.0f && a.held.n > 0) {
+        if (a.prior_budget > 0.0f || a.prior_max_swaps > 0 || a.prior_tail_rank > 0) {
+            const int ms = a.prior_max_swaps > 0 ? (a.prior_max_swaps < a.k ? a.prior_max_swaps : a.k) : a.k;
+            const float budget = a.prior_budget > 0.0f ? a.prior_budget : 3.4028234e38f;
+            const int tail = a.prior_tail_rank > 0 ? (a.prior_tail_rank < a.k ? a.prior_tail_rank : a.k - 1) : 0;
+            launch_pdl(router_select_quota_kernel, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k,
+                       a.weight_scale, (int) a.gate, ids, weights, a.held, a.prior, budget, ms, tail);
+        } else {
+            launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
+                       (int) a.gate, ids, weights, a.held, a.prior);
+        }
+    }
     else if (a.n_expert == 128)
         launch_pdl(router_select_warp_kernel<128>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
                    (int) a.gate, ids, weights);

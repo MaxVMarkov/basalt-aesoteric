@@ -541,6 +541,9 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
                 ra.held = lossy_->held_tabs(il);
                 ra.prior = lossy_->route_prior();
+                ra.prior_budget = lossy_->route_prior_budget();
+                ra.prior_max_swaps = lossy_->route_prior_max_swaps();
+                ra.prior_tail_rank = lossy_->route_prior_tail_rank();
             }
             router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
             if (lossy_ && lossy_->route_tail_skip() > 0)

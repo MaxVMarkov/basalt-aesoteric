@@ -429,6 +429,9 @@ public:
     /// GPU (attach switches them off then, as nothing would be skipped and a bonus for every expert changes a biased choice).
     int route_tail_skip() const { return route_tail_skip_; }
     float route_prior() const { return route_prior_; }
+    float route_prior_budget() const { return route_prior_budget_; }
+    int route_prior_max_swaps() const { return route_prior_max_swaps_; }
+    int route_prior_tail_rank() const { return route_prior_tail_rank_; }
     bool route_lossy() const { return route_tail_skip_ > 0 || route_prior_ > 0.0f; }
     /// A decode window starts: the device table of the experts the GPUs hold now (a main card or second card slot) goes
     /// out on `stream` for the window's routers, the layers that changed since the last window. Copies that land during
@@ -782,6 +785,9 @@ private:
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    float route_prior_budget_ = 0.0f;   ///< BASALT_ROUTE_PRIOR_BUDGET: quota prior's sum-of-gaps limit per token (<=0: none)
+    int route_prior_max_swaps_ = 0;     ///< BASALT_ROUTE_PRIOR_MAX_SWAPS: quota prior's swaps per token (<=0: up to k)
+    int route_prior_tail_rank_ = 0;     ///< BASALT_ROUTE_PRIOR_TAIL: quota prior replaces only ranks >= this (0: every rank)
     bool open_route(std::string& err);
     uint64_t fetch_scratch_ext_reserve_bytes() const;
     void open_fetch_scratch(bool after_reclaim = false);

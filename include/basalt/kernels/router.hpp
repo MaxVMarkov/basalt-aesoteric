@@ -24,6 +24,15 @@ struct RouterArgs {
     /// --route-prior (opt-in, changes the output): above 0, an expert `held` holds is chosen on s + bias + `prior`; the
     /// weights stay the unbiased s of the chosen, normalised as above.  0 = the plain router, bit for bit.
     float prior = 0.0f;
+    /// --route-prior quota: when `prior_budget` > 0 or `prior_max_swaps` > 0, the exact top-k is taken first and a held
+    /// expert outside it replaces an unheld selected one only in greedy order of the smallest score gap: while the sum
+    /// of the applied gaps stays within `prior_budget` (<= 0: no sum limit), at most `prior_max_swaps` replacements are
+    /// made (<= 0: up to k), and one gap is always below `prior` (the max gap).  0 and 0 = the plain prior above.
+    float prior_budget = 0.0f;
+    int prior_max_swaps = 0;
+    /// --route-prior tail quota: only a selected entry ranked at or below `prior_tail_rank` (0-based by the selection
+    /// score) may be replaced by a held expert; 0 = every rank.
+    int prior_tail_rank = 0;
     ResidentTabs held;
 };
 

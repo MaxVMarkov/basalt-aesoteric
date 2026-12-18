@@ -46,6 +46,9 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, const HcA
     if (lossy_) {
         ra.held = lossy_->held_tabs(il);
         ra.prior = lossy_->route_prior();
+        ra.prior_budget = lossy_->route_prior_budget();
+        ra.prior_max_swaps = lossy_->route_prior_max_swaps();
+        ra.prior_tail_rank = lossy_->route_prior_tail_rank();
     }
     router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)

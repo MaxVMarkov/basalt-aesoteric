@@ -13,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -412,6 +413,16 @@ bool ExpertTier::open_route(std::string& err) {
     held_pub_.assign(n, -1);
     route_tail_skip_ = s_.route_tail_skip;
     route_prior_ = s_.route_prior;
+    // local experiment knobs for the quota route-prior (not flags: the fork's env settings)
+    route_prior_budget_ = 0.0f;
+    route_prior_max_swaps_ = 0;
+    route_prior_tail_rank_ = 0;
+    if (const char* v = std::getenv("BASALT_ROUTE_PRIOR_BUDGET")) route_prior_budget_ = (float) std::atof(v);
+    if (const char* v = std::getenv("BASALT_ROUTE_PRIOR_MAX_SWAPS")) route_prior_max_swaps_ = std::atoi(v);
+    if (const char* v = std::getenv("BASALT_ROUTE_PRIOR_TAIL")) route_prior_tail_rank_ = std::atoi(v);
+    if (s_.route_prior > 0.0f && (route_prior_budget_ > 0.0f || route_prior_max_swaps_ > 0 || route_prior_tail_rank_ > 0))
+        basalt::log::info(s_.area.c_str(), "route-prior quota: max gap %g, budget %g, max swaps %d, tail rank %d",
+                          route_prior_, route_prior_budget_, route_prior_max_swaps_, route_prior_tail_rank_);
     return true;
 }
 
