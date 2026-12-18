@@ -26,5 +26,7 @@ Each model has one page for what it computes in and what each rounding costs. Th
   reference](../models/glm-5-3-flash.md#against-the-bf16-reference)).
 - [How quality is measured](quality.md): the suite in brief, the lossy routing flags, greedy identity and wikitext KLD
   (its BF16 bases and reproduction commands).
+- [Offline KLD between runs or packs](offline-kld.md): full-vocabulary `score=` rows from the engine, comparing two runs
+  or packs without a KL base, and the expert-tier determinism a comparison needs (`tools/offline_kld.py`).
 - [Quality suite](quality-suite.md): the quality measure. A stored BF16 reference on chat conversations, scored by KLD, top-1
   and PPL ratio with conversation-bootstrap error bars, paired A/B and a smoke slice.
