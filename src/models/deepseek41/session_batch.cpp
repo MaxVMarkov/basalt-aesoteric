@@ -36,35 +36,48 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
-    if (!running_guard_.begin_pos(r.pos)) {
-        err = kStoppedState;
-        return false;
-    }
-    const int T = r.n_tokens;
-    if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
-        err = "a batch window of " + std::to_string(T) + " rows without row picks";
-        return false;
-    }
-    core::OnDevice on0(cs_[0].dev);
-    err_.clear();
-    if (!flush_features(r.pos, err_) || !batch_prologue(r.tokens, T, r.pos, /*card0_only=*/true)) {
-        err = err_.empty() ? "deepseek41: the batch window failed" : err_;
-        return false;
-    }
-    return true;
+    return batch_reserve_stage(0, r, err);
 }
 
 bool Session::batch_reserve_stage1(const model::DecodeRequest& r, std::string& err) {
-    core::OnDevice on1(cs_[(size_t) head_].dev);
-    if (r.pos == 0) op_[(size_t) head_]->reset();
-    if (!prepare_draw(r, err)) return false;
+    return batch_reserve_stage(head_, r, err);
+}
+
+bool Session::batch_reserve_stage(int stage, const model::DecodeRequest& r, std::string& err) {
+    if (stage == 0) {
+        if (!running_guard_.begin_pos(r.pos)) {
+            err = kStoppedState;
+            return false;
+        }
+        const int T = r.n_tokens;
+        if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
+            err = "a batch window of " + std::to_string(T) + " rows without row picks";
+            return false;
+        }
+        core::OnDevice on0(cs_[0].dev);
+        err_.clear();
+        const bool touch_drafter = !drafter_ || drafter_card_ == 0;
+        if ((touch_drafter && !flush_features(r.pos, err_)) ||
+            !batch_prologue(r.tokens, T, r.pos, /*card0_only=*/true, /*reset_drafter=*/touch_drafter)) {
+            err = err_.empty() ? "deepseek41: the batch window failed" : err_;
+            return false;
+        }
+        return true;
+    }
+    core::OnDevice ons(cs_[(size_t) stage].dev);
+    if (r.pos == 0) {
+        op_[(size_t) stage]->reset();
+        if (drafter_ && drafter_card_ == stage) drafter_->reset(dwin_);
+    }
+    if (drafter_ && drafter_card_ == stage && !flush_features(r.pos, err)) return false;
+    if (stage == head_ && !prepare_draw(r, err)) return false;
     std::string se;
-    if (!op_[(size_t) head_]->stage_token(r.pos, r.n_tokens, stream_on(head_), se)) {
-        err = se.empty() ? "deepseek41: stage 1 token staging failed" : se;
+    if (!op_[(size_t) stage]->stage_token(r.pos, r.n_tokens, stream_on(stage), se)) {
+        err = se.empty() ? "deepseek41: stage " + std::to_string(stage) + " token staging failed" : se;
         return false;
     }
-    if (cudaStreamSynchronize(stream_on(head_)) != cudaSuccess) {
-        err = "the stage-1 staged rows did not land";
+    if (cudaStreamSynchronize(stream_on(stage)) != cudaSuccess) {
+        err = "the stage-" + std::to_string(stage) + " staged rows did not land";
         return false;
     }
     return true;
@@ -96,18 +109,18 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 }
 
 bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) {
-    err_.clear();
-    LossyWindow lossy(*this, 0, 1);
-    if (batch_layers_stage0(v)) return true;
-    err = err_.empty() ? "deepseek41: stage 0 failed" : err_;
-    return false;
+    return batch_forward_stage(0, v, err);
 }
 
 bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) {
+    return batch_forward_stage(head_, v, err);
+}
+
+bool Session::batch_forward_stage(int stage, const model::BatchView& v, std::string& err) {
     err_.clear();
-    LossyWindow lossy(*this, head_, head_ + 1);
-    if (batch_layers_stage1(v)) return true;
-    err = err_.empty() ? "deepseek41: stage 1 failed" : err_;
+    LossyWindow lossy(*this, stage, stage + 1);
+    if (batch_layers_stage(stage, v)) return true;
+    err = err_.empty() ? "deepseek41: stage " + std::to_string(stage) + " failed" : err_;
     return false;
 }
 
@@ -183,7 +196,7 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
 
 // A window's start before its layers, as step_impl's: the history, the positions staged, the rows' embeddings in the four
 // streams (h_emb4_; row 0's may have been made while the drafter ran) and their Engram reads.
-bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only) {
+bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only, bool reset_drafter) {
     const size_t n = (size_t) g_.n_embd;
     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
     if (pos > 0 && (int64_t) hist_.size() < pos)
@@ -192,7 +205,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     if (pos == 0) {
         whole_from_ = 0;
         for (int c = 0; c < c_end; ++c) op_[(size_t) c]->reset();
-        if (drafter_) drafter_->reset(dwin_);
+        if (reset_drafter && drafter_) drafter_->reset(dwin_);
         invalidate_dfly_tap();
     }
     {
@@ -245,20 +258,23 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     ra.weight_scale = g_.weight_scale;
     std::string err;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
-    const int32_t* wpos[2] = {nullptr, nullptr};
+    const int32_t* wpos[kMaxSplitCards] = {};
     kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
     for (int il = il_lo; il < il_hi; ++il) {
-        const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
-        if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
-            hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
-            if (!hand_off_rows(R)) return false;
-            if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
-            set_card(head_);
+        const bool expand = il > 0 && !is_cut(il);   // the previous layer's expansion into x_, on its own card
+        if (allow_cross_stage && is_cut(il)) {   // previous card's part ends here: last expansion, hand-off, taps
+            const int dst_card = m_.card_of(il);
+            const int src_card = dst_card - 1;
+            hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+            if (!hand_off_rows_batch(src_card, v)) return false;
+            if (drafter_ && drafter_card_ == dst_card) drafter_->after_staging(stream_on(dst_card));
+            set_card(dst_card);
             st = stream_;
             if (lossy_) lossy_->publish_held(stream_);
-            if (drafter_ && drafter_card_ == head_)
-                for (int i = 0; i < v.n; ++i)
-                    if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
+            if (drafter_ && drafter_card_ == dst_card)
+                for (int sc = 0; sc < dst_card; ++sc)
+                    for (int i = 0; i < v.n; ++i)
+                        if (!carry_feature_slots(*seg(i), rows(i), sc, dst_card)) return false;
             kernels::pdl_state().plain = 1;
         }
         const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
@@ -354,21 +370,23 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         kernels::pdl_state().plain = 1;
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
-        if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
+        if (il == 0 || is_cut(il)) ops_->begin_token(v.reqs[0].pos, R);
         if (drafter_ && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
             // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
             Session* s = seg(v.n - 1);
-            // a drafter on the first card reads no cross there: card 1's taps cross here instead, behind the last
-            // staging that still reads the drafter's rows. In split-pipeline mode card 1 never touches card 0's
-            // drafter; flush_features() injects every session's taps cleanly on card 0 during draft_batch().
-            const bool crossed = allow_cross_stage && split_ && drafter_card_ == 0 && card == 1;
+            // if the drafter lives on an earlier card than feat_last_, carry taps across here in serial mode.
+            // In split-pipeline mode (allow_cross_stage == false), only stage inline when all feature taps live
+            // on drafter_card_ (same check as flush_features()); otherwise flush_features() host-stages them cleanly.
+            const bool crossed = allow_cross_stage && split_ && (int) card != drafter_card_;
             if (crossed) {
                 drafter_->after_staging(stream_on(drafter_card_));
-                if (!carry_feature_slots(*s, rows(v.n - 1), 1, 0)) return false;
+                for (int sc = 0; sc < nc_; ++sc)
+                    if (sc != drafter_card_ && !carry_feature_slots(*s, rows(v.n - 1), sc, drafter_card_)) return false;
                 kernels::pdl_state().plain = 1;
             }
-            if (card == (size_t) drafter_card_ || crossed) {
+            const bool local_stage = card == (size_t) drafter_card_ && (allow_cross_stage || all_taps_on_drafter());
+            if (local_stage || crossed) {
                 ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current
                 kernels::PdlScope pdl_stage(false);
                 std::string se;
@@ -439,26 +457,23 @@ bool Session::batch_layers(const model::BatchView& v) {
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
 
-// Split-pipeline stage 0 (card 0 only): layers [0, xcut_), last expansion, hand-off out, and card 0 tier pump.
-bool Session::batch_layers_stage0(const model::BatchView& v) {
+// Split-pipeline stage `stage` (`0 .. nc_ - 1`): hand-off in (for stage > 0), this card's layers,
+// hand-off out (for stage < nc_ - 1) or final head + output_norm (for stage == head_), and this card's tier pump.
+bool Session::batch_layers_stage(int stage, const model::BatchView& v) {
     const size_t n = (size_t) g_.n_embd;
     const int R = v.w.rows;
-    set_card(0);
-    if (!batch_layers_range(v, 0, xcut_, /*allow_cross_stage=*/false)) return false;
-    hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
-    if (!hand_off_out(R)) return false;
-    op_[0]->end_window();
-    return true;
-}
-
-// Split-pipeline stage 1 (card 1 only): hand-off in, layers [xcut_, L), head, and card 1 tier pump.
-bool Session::batch_layers_stage1(const model::BatchView& v) {
-    const size_t n = (size_t) g_.n_embd;
-    const int R = v.w.rows;
-    set_card(head_);
-    if (!hand_off_in(R)) return false;
-    if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
+    const int il_lo = m_.split_at(stage);
+    const int il_hi = m_.split_end(stage);
+    set_card(stage);
+    if (stage > 0 && !hand_off_in_batch(stage - 1, v, v.handoff_slot)) return false;
+    if (!batch_layers_range(v, il_lo, il_hi, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
+    if (stage < nc_ - 1) {
+        hc_post(ffn_sum_, x2_, coef_f_[(il_hi - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        if (!hand_off_out_batch(stage, v, v.handoff_slot)) return false;
+        op_[(size_t) stage]->end_window();
+        return true;
+    }
     {
         kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
         hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);

@@ -81,8 +81,15 @@ struct WindowRows {
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
-    // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
-    float *h_handoff = nullptr, *h_coef = nullptr, *h_feat = nullptr, *h_dfeat = nullptr;
+    // Per-cut double-buffered device handoff staging (owned by producer card c for cut c -> c+1) so concurrent
+    // SplitPipe stages never race WindowRows::x / coef_f / CardScratch::cand.
+    float *handoff_x[2] = {nullptr, nullptr}, *handoff_coef[2] = {nullptr, nullptr};
+    int32_t *handoff_cand[2] = {nullptr, nullptr}, *handoff_cand_n[2] = {nullptr, nullptr};
+    // Non-P2P host fallback staging (double-buffered per cut on producer card c), plus feature staging on card 0.
+    float *h_handoff[2] = {nullptr, nullptr}, *h_coef[2] = {nullptr, nullptr};
+    int32_t *h_cand[2] = {nullptr, nullptr}, *h_cand_n[2] = {nullptr, nullptr};
+    uint8_t *h_kv_rep[2] = {nullptr, nullptr}, *h_ik_rep[2] = {nullptr, nullptr};
+    float *h_feat = nullptr, *h_dfeat = nullptr;
     ~WindowRows() {
         core::OnDevice here(dev);
         for (void* p : dev_allocs) cudaFree(p);
@@ -170,9 +177,9 @@ public:
     // a read of a few thousand tokens streams every expert over the bus
     int64_t disk_min_tokens() const override { return 2048; }
     /// Each card's tier, made by its operations at the first ask.
-    std::array<core::ExpertTier*, 2> tiers() const {
+    std::array<core::ExpertTier*, kMaxSplitCards> tiers() const {
         std::string e;
-        std::array<core::ExpertTier*, 2> t{};
+        std::array<core::ExpertTier*, kMaxSplitCards> t{};
         for (int c = 0; c < nc_; ++c) t[(size_t) c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
         return t;
     }
@@ -223,7 +230,11 @@ public:
     // the engine fits a single-window cost model (DraftCost) and prices each draft row against it instead of splitting rounds
     bool measured_rounds() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
-    void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
+    void set_split_pipeline_overlap(bool on) override { split_pipe_busy_mask_ = on ? (1u << 1) : 0u; }
+    void set_split_pipeline_busy_mask(uint32_t busy_mask) override { split_pipe_busy_mask_ = busy_mask; }
+    int split_pipeline_draft_stage() const override { return drafter_card_; }
+    bool split_pipeline_draft_on_stage1() const override { return split_ && drafter_card_ == head_; }
+    bool split_pipeline_overlap_check() const override { return split_pipeline_capable(); }
 
 protected:
     const char* batch_name() const override { return "deepseek41"; }
@@ -233,20 +244,36 @@ protected:
     // and queues every session's take and draw on it, so with a split it is that card's stream, not the leader's card-0 one.
     cudaStream_t batch_stream() const override { return stream_on(head_); }
     bool batch_captured() const override { return false; }
-    bool batch_stage0_capable() const override {
-        return split_ && !dfly_ && (!drafter_ || drafter_card_ == 0) && cs_[0].dev != cs_[(size_t) head_].dev;
+    bool all_taps_on_drafter() const {
+        if (!drafter_ || drafter_->device() != cs_[(size_t) drafter_card_].dev) return false;
+        for (int l : feat_layers_)
+            if (l >= 0 && m_.card_of(l) != drafter_card_) return false;
+        return true;
     }
+    bool batch_stage0_capable() const override {
+        if (!split_ || dfly_) return false;
+        for (int a = 0; a < nc_; ++a)
+            for (int b = a + 1; b < nc_; ++b)
+                if (cs_[(size_t) a].dev == cs_[(size_t) b].dev) return false;
+        if (!drafter_) return true;
+        if (nc_ == 2) return drafter_card_ == 0;
+        return drafter_card_ == head_ || drafter_card_ == 0;
+    }
+    int batch_pipeline_stages() const override { return batch_stage0_capable() ? nc_ : 1; }
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
+    cudaStream_t batch_stream_stage(int stage) const override { return stream_on(stage); }
     // session_batch.cpp
     bool batch_ready() const override;
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) override;
     bool batch_reserve_stage1(const model::DecodeRequest& r, std::string& err) override;
+    bool batch_reserve_stage(int stage, const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string& err) override;
     bool batch_forward_stage0(const model::BatchView& v, std::string& err) override;
     bool batch_forward_stage1(const model::BatchView& v, std::string& err) override;
+    bool batch_forward_stage(int stage, const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
     bool batch_end(std::optional<cudaError_t> synced) override;
@@ -292,9 +319,10 @@ private:
     const float* wf(int layer, const char* suffix);
     void dump(const char* name, int layer, int64_t pos, const void* dev, size_t bytes);
     bool engram_at(int il) const;
+    bool is_cut(int il) const { return split_ && il > 0 && m_.card_of(il) != m_.card_of(il - 1); }
     // The Engram projection of layer `il` runs ahead of layer `il` on `eng_st_` (graphs only), never across a split
-    // cut where layer il - 1 ran on card 0 and its tail was already flushed before hand-off.
-    bool engram_ahead(int il) const { return fused_ && il > 0 && !(split_ && il == xcut_) && engram_at(il); }
+    // cut where layer il - 1 ran on the previous card and its tail was already flushed before hand-off.
+    bool engram_ahead(int il) const { return fused_ && il > 0 && !is_cut(il) && engram_at(il); }
     bool need_x0() const { return engram_at(0) || (drafter_ && drafter_->feature_slot(0) >= 0) || !dump_dir_.empty(); }
     bool engram_ready(size_t k) const;
     void engram_prev(int64_t pos, int32_t* prev) const;
@@ -416,11 +444,10 @@ private:
     void sync_rewind(int64_t pos);
     // session_batch.cpp
     bool run_batch_head(const model::BatchView& v, int R, void* st);
-    bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only);
+    bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only, bool reset_drafter = true);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
     bool batch_layers(const model::BatchView& v);
-    bool batch_layers_stage0(const model::BatchView& v);
-    bool batch_layers_stage1(const model::BatchView& v);
+    bool batch_layers_stage(int stage, const model::BatchView& v);
     // session_step.cpp
     bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
 
@@ -466,9 +493,12 @@ private:
     float* ekv_on(size_t k, int c) const { return !split_ || c == card_ ? ekv_[k] : cs_[(size_t) c].ekv[k]; }
     float* erow_d_on(size_t k, int c) const { return !split_ || c == card_ ? erow_d_[k] : cs_[(size_t) c].erow_d[k]; }
     void* eq8_on(size_t k, int c) const { return !split_ || c == card_ ? eq8_[k] : cs_[(size_t) c].eq8[k]; }
-    bool hand_off_out(int R);
-    bool hand_off_in(int R);
-    bool hand_off_rows(int R);
+    bool hand_off_out(int cut, int R, int slot, int n_segs, Session* const* segs, const int64_t* pos, const int* nr);
+    bool hand_off_in(int cut, int R, int slot, int n_segs, Session* const* segs, const int64_t* pos, const int* nr);
+    bool hand_off_rows(int cut, int R, int n_segs, Session* const* segs, const int64_t* pos, const int* nr);
+    bool hand_off_out_batch(int cut, const model::BatchView& v, int slot);
+    bool hand_off_in_batch(int cut, const model::BatchView& v, int slot);
+    bool hand_off_rows_batch(int cut, const model::BatchView& v);
     bool carry_feature_slots(Session& s, int T, int src_card, int dst_card);
 
     DsModel& m_;
@@ -493,19 +523,17 @@ private:
     cudaEvent_t mix_ev_[4] = {};      // its fork and join points: attention sublayer, FFN sublayer
     cudaStream_t row_st_ = nullptr;   // the routed experts' rows, a branch beside the router
     cudaEvent_t row_ev_[2] = {};      // its fork and join
-    LayerOps* ops_ = nullptr;         // the layer state of the card that is current
-    std::unique_ptr<LayerOps> op_[2]; // one per card, bound to its device and tier
-    int nc_ = 1;                      // the cards the run divides its layers over
-    int card_ = 0;                    // the card the members stand for (always 0 without a split)
-    int xcut_ = 0;                    // the first layer the head card runs
-    int head_ = 0;                    // the card that runs the last layer, the head and the draws
+    LayerOps* ops_ = nullptr;                      // the layer state of the card that is current
+    std::unique_ptr<LayerOps> op_[kMaxSplitCards]; // one per card, bound to its device and tier
+    int nc_ = 1;                                   // the cards the run divides its layers over
+    int card_ = 0;                                 // the card the members stand for (always 0 without a split)
+    int head_ = 0;                                 // the card that runs the last layer, the head and the draws
     bool split_ = false;
-    bool peer_ = false;               // the cards can copy to each other's memory directly
-    bool split_pipe_overlap_ = false; // another microbatch's stage 1 is concurrently active on card 1
-    CardState cs_[2];
-    float* h_handoff_ = nullptr;      // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
-    float* h_coef_ = nullptr;
-    float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
+    bool peer_[kMaxSplitCards - 1] = {};           // adjacent cards (c, c+1) can copy P2P
+    bool peer_pair_[kMaxSplitCards][kMaxSplitCards] = {};
+    uint32_t split_pipe_busy_mask_ = 0;            // bit s = pipeline stage s is currently busy with another microbatch
+    CardState cs_[kMaxSplitCards];
+    float* h_feat_ = nullptr;                      // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool between_hold_ = false;   // prefill_ is a bounded-lend concurrent workspace kept open across between-window chunks
@@ -526,7 +554,7 @@ private:
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
     float* blogits_ = nullptr;  // a batch window's logits (the card's WindowRows), which each segment's take copies out
-    std::shared_ptr<WindowRows> rows_[2];   // [card] the window rows every session shares there
+    std::shared_ptr<WindowRows> rows_[kMaxSplitCards];   // [card] the window rows every session shares there
     float* lp_buf_ = nullptr;   // row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     // per Engram layer: its dequantized rows (mapped host memory) as the host and the kernels see them, the projection's
     // q8_1 scratch and result; the stream a projection one layer ahead runs on, its start and its end per layer
@@ -583,7 +611,7 @@ private:
     int feat_n_ = 0;
     bool staged_ = false;        // those rows' latents were made beside their window (DsparkDrafter::stage)
     int feat_last_ = -1;               // the drafter's last target layer
-    int feat_first_on_[2] = {-1, -1};        // its first target layer on each card: where that card's taps begin
+    int feat_first_on_[kMaxSplitCards] = {-1, -1, -1, -1};  // its first target layer on each card: where that card's taps begin
     std::vector<int> feat_layers_;   // the target layer behind each feature slot (-1: none)
     int drafter_dev_ = -1;           // the device the shared drafter runs on
     int drafter_card_ = 0;           // the card whose rows its stages read (the head card, or card 0 of a split)
