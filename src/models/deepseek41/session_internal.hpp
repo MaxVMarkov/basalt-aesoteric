@@ -204,11 +204,11 @@ public:
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
-    // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
-    // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
+    // While other slots decode, read in kShortChunk (1024) chunks so prefill fits in the standing short-prompt
+    // workspace reserved beside the full VRAM expert tier (zero tier lend/reclaim thrashing and bounded decode stalls).
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
     // RAM experts twice as often while still honouring BYIELD boundaries.
-    int prefill_window_rows() const override { return prefillp::kGridChunk; }
+    int prefill_window_rows() const override { return prefillp::kShortChunk; }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
@@ -274,11 +274,13 @@ private:
     void settle_tier();
     void forget_tier_use();
     void decay_tier_use();
-    void release_short_prompt();
+    void release_held_prompt();
     void release_any_solo_graphs() {
         m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });
     }
-    void close_prompt_path(bool reset_prompt = true, bool warm_for_decode = false);
+    bool any_tier_empty() const;
+    void pause_between_chunks();
+    void close_prompt_path(bool reset_prompt = true, bool warm_for_decode = false, bool restore_lent = false);
     void tap_features();
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp
@@ -506,6 +508,7 @@ private:
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
+    bool between_hold_ = false;   // prefill_ is a bounded-lend concurrent workspace kept open across between-window chunks
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
     std::unique_ptr<VisionEncoder> vis_;
@@ -516,7 +519,9 @@ private:
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
+    prefillp::RunningGuard running_guard_;
     static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
+    static constexpr const char* kStoppedState = "deepseek41: a mid-chunk stop left partial GPU state: rewind to a checkpoint or start from position 0";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;

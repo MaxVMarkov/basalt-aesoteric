@@ -5,6 +5,7 @@ namespace basalt::models::deepseek41 {
 
 PrefillFfnImpl::~PrefillFfnImpl() {
     core::OnDevice here(device_);
+    cancel_peer_prepared();
     for (auto& p : stq_peers_)
         if (p) p->close();
     stop_prefetch();
@@ -266,6 +267,38 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     }
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
+}
+
+void PrefillFfnImpl::cancel_peer_prepared() {
+    if (split_share_) split_share_->cancel_prepared();
+    if (tier_ && tier_->peer_share()) {
+        std::vector<prefill::PeerShare*> seen;
+        for (int tl = 0; tl < tier_n_; ++tl) {
+            if (prefill::PeerShare* sh = tier_->share_for(tl)) {
+                if (std::find(seen.begin(), seen.end(), sh) == seen.end()) {
+                    seen.push_back(sh);
+                    sh->cancel_prepared();
+                }
+            }
+        }
+    }
+}
+
+void PrefillFfnImpl::abort_chunk() {
+    core::OnDevice here(device_);
+    cancel_peer_prepared();
+    stop_prefetch();
+    ahead_ = false;
+    ahead_primed_ = false;
+    if (ids_staged_layer_ >= 0) {
+        cudaEventSynchronize(ids_ev_out_);
+        ids_staged_layer_ = -1;
+    }
+    if (copy_) cudaStreamSynchronize(copy_);
+    if (dq_st_) cudaStreamSynchronize(dq_st_);
+    if (ids_st_) cudaStreamSynchronize(ids_st_);
+    for (int i = 0; i < 2; ++i)
+        if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
 }
 
 void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x) {

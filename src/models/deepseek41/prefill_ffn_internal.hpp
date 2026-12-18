@@ -118,6 +118,7 @@ public:
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
     const std::vector<float>& route_hist() const override { return route_hist_; }
+    void abort_chunk() override;
     void clear_route_hist() override { route_hist_.clear(); }
 private:
     void record_route_hist(int il, const std::vector<std::vector<int32_t>>& by) {
@@ -200,6 +201,7 @@ private:
     void stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
+    void cancel_peer_prepared();
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
 
     template <class P>

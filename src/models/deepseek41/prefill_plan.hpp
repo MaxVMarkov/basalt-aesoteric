@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -124,6 +125,75 @@ inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, Ca
     return ctxp::cache_bytes(backed, ratios, f) - ctxp::cache_bytes(kKeepPositions, ratios, f) >= kTrimBytes ? kKeepPositions : backed;
 }
 
+/// FNV-1a hash of one chunk's Engram token window (pos0, T, preceding n_gram-1 history ids, and chunk tokens).
+inline uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,
+                                   const std::vector<int32_t>& hist) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix((uint64_t) pos0);
+    mix((uint64_t) T);
+    const int np = n_gram - 1;
+    for (int j = 0; j < np; ++j) {
+        const int64_t q = pos0 - np + j;
+        const int32_t p = (q >= 0 && q < (int64_t) hist.size()) ? hist[(size_t) q] : 0;
+        mix((uint32_t) p);
+    }
+    for (int t = 0; t < T; ++t) mix((uint32_t) tokens[t]);
+    return h;
+}
+
+/// Tracks the single session holding a reusable prompt workspace (`short_prompt_` or `between_hold_`) on a model so
+/// KV growth, other prompts, image encoding, or memory replans can release it on demand (restoring lent tier slots
+/// when `between_hold` is true), and `kv_room_wanted`/`kv_room_take` avoid fighting an active `between_hold` slice.
+struct HeldPrompt {
+    void* owner = nullptr;
+    bool between_hold = false;
+    std::function<void()> release;
+
+    void set(void* who, bool is_between_hold, std::function<void()> fn) {
+        owner = who;
+        between_hold = is_between_hold;
+        release = std::move(fn);
+    }
+    void clear_if(void* who) {
+        if (owner == who) {
+            owner = nullptr;
+            between_hold = false;
+            release = nullptr;
+        }
+    }
+    bool release_if(void* except = nullptr) {
+        if (!owner || owner == except) return false;
+        auto fn = std::move(release);
+        owner = nullptr;
+        between_hold = false;
+        if (fn) fn();
+        return true;
+    }
+};
+
+/// Guards against resuming or saving partial GPU layer state left behind by a mid-chunk prefill stop: rejects
+/// continuation at `pos > 0` and `running_state(save=true)` until a checkpoint restore or a `pos == 0` reset clears it.
+struct RunningGuard {
+    bool invalid = false;
+    void mark_invalid() { invalid = true; }
+    void on_restore() { invalid = false; }
+    void on_trim(int64_t keep) {
+        if (keep <= 0) invalid = false;
+    }
+    bool begin_pos(int64_t pos) {
+        if (pos == 0) {
+            invalid = false;
+            return true;
+        }
+        return !invalid;
+    }
+    bool can_save() const { return !invalid; }
+};
+
 /// Indices into `layers` of the Engram layers a chunk running layers 0..n_run-1 applies, in layer order.
 /// Picture rows (`picture_rows == true`) skip Engram completely, so none are staged or timed.
 inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, int n_run, bool picture_rows) {
@@ -135,12 +205,76 @@ inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, in
     return order;
 }
 
-/// Tokens to plan a chunk's workspaces and tier-loan policy for. When the caller supplies remaining `total_tokens`,
-/// plan for `max(total_tokens, n_tokens)` so trailing remainders stay on the short-prompt path instead of lending
-/// and reclaiming the VRAM tier again; fall back to `reopen_plan` only on intermediate chunks with no `total_tokens`.
-inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bool more) {
+/// Tokens to plan a chunk's workspaces and tier-loan policy for. When `between` is true (other slots decode between
+/// chunks), plan strictly for this chunk (`n_tokens`) rather than remaining `total_tokens` so concurrent prefills stay
+/// on the standing short-prompt path beside the warm VRAM tier (or lend only a bounded slice for `n_tokens` when tight).
+/// Otherwise, when the caller supplies remaining `total_tokens`, plan for `max(total_tokens, n_tokens)` so trailing
+/// remainders stay on the short-prompt path instead of lending and reclaiming the VRAM tier again; fall back to
+/// `reopen_plan` only on intermediate chunks with no `total_tokens`.
+inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bool more, bool between = false) {
+    if (between) return n_tokens;
     if (total_tokens > 0) return std::max(total_tokens, n_tokens);
     return (more && reopen_plan > 0) ? std::max(reopen_plan, n_tokens) : n_tokens;
+}
+
+/// Device bytes to lend from the expert tier to fit workspaces for a prompt planned for `tokens`.
+inline uint64_t lend_bytes(const Dims& d, int tokens) {
+    int c = kMaxChunk;
+    while (c / 2 >= tokens && c / 2 >= kMinChunk) c /= 2;
+    return chunk_bytes(d, c, tokens) + kMargin + (256ull << 20);
+}
+
+/// Whether a concurrent (`between`) chunk may keep its prompt workspace allocated across decode windows instead of
+/// tearing down and reclaiming the expert tier on every chunk. Keeps the standing short-prompt workspace (zero tier
+/// lending) and any bounded partial-lend workspace that left live hot expert slots on every card; tears down and
+/// restores lent slots whenever `lend_all()` emptied any card's tier.
+inline bool keep_between_workspace(bool short_prompt, bool any_tier_empty) {
+    return short_prompt || !any_tier_empty;
+}
+
+enum class ChunkStatus { Done, Stopped, Error };
+
+struct ChunkRunResult {
+    bool ok = true;
+    bool stopped = false;
+};
+
+/// Drives `n` tokens in chunks of `cap`, checking `stop` before and after each chunk and distinguishing clean
+/// mid-chunk stops (`ChunkStatus::Stopped`) from errors (`ChunkStatus::Error`). Reports progress only for completed
+/// chunks and runs `on_abort` + `cancel_ahead` on stop or error so streams and prefetched reads drain cleanly.
+template <class RunChunk, class AbortFn, class CancelAheadFn>
+inline ChunkRunResult run_chunks(int n, int cap, RunChunk&& run_chunk, const std::function<bool()>& stop,
+                                 const std::function<void(int)>& on_progress, AbortFn&& on_abort,
+                                 CancelAheadFn&& cancel_ahead) {
+    ChunkRunResult out;
+    for (int off = 0; off < n; off += cap) {
+        if (stop && stop()) {
+            out.stopped = true;
+            cancel_ahead();
+            break;
+        }
+        const int T = std::min(cap, n - off);
+        const ChunkStatus st = run_chunk(off, T);
+        if (st == ChunkStatus::Error) {
+            on_abort();
+            cancel_ahead();
+            out.ok = false;
+            return out;
+        }
+        if (st == ChunkStatus::Stopped) {
+            out.stopped = true;
+            on_abort();
+            cancel_ahead();
+            break;
+        }
+        if (on_progress) on_progress(off + T);
+        if (stop && stop()) {
+            out.stopped = true;
+            cancel_ahead();
+            break;
+        }
+    }
+    return out;
 }
 
 /// Active STQ/EXL3 expert descriptor for peer-prefill load balancing (free of CUDA so unit tests drive it directly).
