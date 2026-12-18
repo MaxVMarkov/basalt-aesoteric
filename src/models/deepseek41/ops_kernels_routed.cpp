@@ -66,10 +66,13 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     const int n_fetched = tier_->fetch_rows(tl, lk, start);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
+    core::JoinWord jw;
+    PeerFinish peer_join;
     if (peer) {
         int32_t kind[kLookupK] = {};
         for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
         if (!peer->raise(tl, h_ids_, kind, err)) return false;
+        peer_join.peer = peer;
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
@@ -79,7 +82,6 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         reading = reading || lk.reading[i];
         on_peer = on_peer || lk.peer[i];
     }
-    core::JoinWord jw;
     CpuJoin join;
     if (cpu) {
         tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
@@ -267,9 +269,11 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (peer && !peer->run_fetched(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
+    const bool peer_p2p = peer && peer->has_p2p_out();
     WindowRowPtrs rp{};
     for (int r = 0; r < T * K; ++r)
-        rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+        rp.p[r] = (lk.dev[uidx[r]] || (peer_p2p && lk.peer[uidx[r]])) ? ex_rows_ + (size_t) r * n
+                  : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
     if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
@@ -296,7 +300,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         join.now();
     }
     if (cpu || reading) tier_->promote(tl, lk);
-    if (peer && !peer->finish(nullptr, err)) return false;
+    if (!peer_join.now(err)) return false;
     jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
@@ -369,10 +373,13 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     const int n_fetched = tier_->fetch(tl, lk);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
+    core::JoinWord jw;
+    PeerFinish peer_join;
     if (peer) {
         int32_t kind[kLookupK] = {};
         for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
         if (!peer->raise(tl, lk.experts, kind, err)) return false;
+        peer_join.peer = peer;
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
@@ -382,7 +389,6 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         reading = reading || lk.reading[k];
         on_peer = on_peer || lk.peer[k];
     }
-    core::JoinWord jw;
     CpuJoin join;
     if (cpu) {
         tier_->start_cpu(tl, h_x_, lk, h_rows_);
@@ -595,9 +601,11 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (peer && !peer->run_fetched(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
+    const bool peer_p2p = peer && peer->has_p2p_out();
     RowPtrs rp{};
     for (int k = 0; k < K; ++k)
-        rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+        rp.p[k] = (lk.dev[k] || (peer_p2p && lk.peer[k])) ? ex_rows_ + (size_t) k * g_.n_embd
+                  : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
     if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
@@ -623,7 +631,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         join.now();
     }
     if (cpu || reading) tier_->promote(tl, lk);
-    if (peer && !peer->finish(nullptr, err)) return false;
+    if (!peer_join.now(err)) return false;
     jw.raise();
     tier_->mark_gap(st);
     tier_->pump(-1, 3);

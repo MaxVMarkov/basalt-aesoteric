@@ -81,6 +81,22 @@ struct PeerArm {
     }
 };
 
+// Drains a raised second-card share on every way out (declared after JoinWord so peer P2P writes to ex_rows_ finish
+// before JoinWord unblocks main-GPU readers or ex_rows_ can be reused/freed on error paths).
+struct PeerFinish {
+    core::PeerExperts* peer = nullptr;
+    ~PeerFinish() {
+        std::string e;
+        if (peer) (void) peer->finish(nullptr, e);
+    }
+    bool now(std::string& err) {
+        if (!peer) return true;
+        core::PeerExperts* p = peer;
+        peer = nullptr;
+        return p->finish(nullptr, err);
+    }
+};
+
 // A window's plan: the distinct experts of its rows, each with the rows it computes.
 struct WindowPlan {
     unsigned long long ptr[core::ExpertTier::kMaxK];
@@ -331,7 +347,7 @@ private:
     void* ex_plan2_ = nullptr;
     float* ex_rows_ = nullptr;
     ExpertPlan* h_plan_ = nullptr;
-    float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
+    float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
     int64_t staged_pos_ = -1;
