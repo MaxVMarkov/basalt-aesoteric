@@ -21,6 +21,7 @@
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/conv_cache.hpp"
+#include "basalt/log.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
@@ -29,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -198,6 +200,27 @@ class SessionRequest final : public Request {
 public:
     friend class SessionRuntime;
     explicit SessionRequest(SessionRuntime& runtime) : Request(runtime), rt_(runtime) {}
+
+    // true while a halted read may go on: the conversation cache is on, RAM is not critical, the engine's input
+    // is alive, and the cap has not run out (STRATA_SERVE_FINISH_READ_S, 0 = never)
+    bool finish_read_on_halt() {
+        static const int64_t cap_s = [] {
+            const char* v = std::getenv("STRATA_SERVE_FINISH_READ_S");
+            return v != nullptr ? std::atoll(v) : (int64_t) 600;
+        }();
+        if (runtime_.o.prompt_cache <= 0 || cap_s <= 0 || runtime_.ram_stop.load() || runtime_.stdin_lost.load())
+            return false;
+        if (!finishing_) {
+            finishing_ = true;
+            finish_t0_ = Clock::now();
+            basalt::log::warn("basalt serve", "the client stopped waiting: the prompt read goes on "
+                              "(up to %lld s) so its retry resumes from the cache", (long long) cap_s);
+        }
+        const double s = std::chrono::duration<double>(Clock::now() - finish_t0_).count();
+        return s <= (double) cap_s;
+    }
+    bool finishing_ = false;
+    Clock::time_point finish_t0_{};
 
     static constexpr bool kSpeculates = true;
     /// Before each decode window, the model's upkeep a batch round runs before its windows (an adaptive expert tier follows
