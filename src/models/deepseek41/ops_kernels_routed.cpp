@@ -702,6 +702,7 @@ bool KernelOps::shared_iws(size_t bytes) {
     }
     iws_hold_ = w;
     iws_ = w.get();
+    iws_bytes_ = bytes;
     return true;
 }
 
