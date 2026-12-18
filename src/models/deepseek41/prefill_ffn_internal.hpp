@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 
@@ -55,6 +56,7 @@ constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a shor
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
 constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
+constexpr int kStqDqBatch = 4;      // max experts per batched exl3_dequant_*_multi launch (matches kDqBatch)
 
 struct CpuRows {
     std::vector<kernels::cpu::ExpertJobMulti> jobs;
@@ -205,6 +207,7 @@ private:
         void* v = nullptr;
         if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
         dev_.push_back(v);
+        dev_bytes_ += bytes;
         p = (P*) v;
         return true;
     }
@@ -268,6 +271,7 @@ private:
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
+    uint64_t dev_bytes_ = 0;
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
@@ -279,7 +283,9 @@ private:
     bool has_stq_ = false, all_stq_ = false;
     cublasHandle_t blas_ = nullptr;
     cudaStream_t dq_st_ = nullptr;
-    uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
+    uint16_t *dq_gu_[2][kStqDqBatch] = {}, *dq_dn_[2][kStqDqBatch] = {};
+    int stq_dq_batch_ = 1;
+    size_t stq_stage_cap_ = 1;
     cudaEvent_t dq_done_[2] = {nullptr, nullptr}, dq_free_[2] = {nullptr, nullptr};
     void* stq_fused_scr_ = nullptr;
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_fused_plan_ = nullptr;
