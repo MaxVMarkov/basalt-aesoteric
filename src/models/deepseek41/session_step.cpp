@@ -137,6 +137,9 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     if (lossy_) {   // a decode window with the lossy routing flags: the experts the GPUs hold
         ra.held = lossy_->held_tabs(il);
         ra.prior = lossy_->route_prior();
+        ra.prior_budget = lossy_->route_prior_budget();
+        ra.prior_max_swaps = lossy_->route_prior_max_swaps();
+        ra.prior_tail_rank = lossy_->route_prior_tail_rank();
     }
 
     const bool do_pred = can_capture_pred(il, T);

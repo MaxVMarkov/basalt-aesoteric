@@ -187,6 +187,9 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stag
     if (lossy_) {
         ra.held = lossy_->held_tabs(il);
         ra.prior = lossy_->route_prior();
+        ra.prior_budget = lossy_->route_prior_budget();
+        ra.prior_max_swaps = lossy_->route_prior_max_swaps();
+        ra.prior_tail_rank = lossy_->route_prior_tail_rank();
     }
     run_router(il, normed_, wf(il, "exp_probs_b.bias"), R, ra, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
