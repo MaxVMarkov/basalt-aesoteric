@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <chrono>
 #include <exception>
 #include <string>
 #include <vector>
@@ -46,6 +47,7 @@ struct CardBatchGraphs {
     int capture_count = 0;
     int capture_attempts = 0;
     int eviction_count = 0;
+    double capture_ms_total = 0.0;
 
     CardBatchGraphs(int device, int first_layer, int num_layers)
         : dev(device), il_lo(first_layer), nl_card(num_layers) {}
@@ -222,6 +224,14 @@ struct CardBatchGraphs {
             }
             return true;
         }
+        const auto cap_t0 = std::chrono::steady_clock::now();
+        struct CapTimer {
+            double& total;
+            std::chrono::steady_clock::time_point t0;
+            ~CapTimer() {
+                total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+        } cap_timer{capture_ms_total, cap_t0};
         for (;;) {
             ++capture_attempts;
             const bool pdl_try = !pdl_force_off && kernels::pdl_requested();

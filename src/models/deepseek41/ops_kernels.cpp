@@ -583,9 +583,9 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
     const uint64_t caches = context_bytes(card);
     core::ExpertTier::Reserve r;
-    // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
-    // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
-    // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
+    // Keep `r.copies` as the hard copies-only floor (used by `least_free` and KV-floor sizing) while `r.beside_homes`
+    // reserves the standing short/concurrent prefill workspace softly when VRAM allows.
+    r.beside_homes = prefillp::workspace_bytes(d, prefillp::short_chunk(d)) + prefillp::kShortMargin;
     r.copies = caches + mod_room;
     r.caches = caches;
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
@@ -595,7 +595,6 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // STQ/EXL3 packs do not run the MMQ read-ahead ring (see prefill_plan.hpp), so they do not reserve ahead_bytes.
     r.homes = prompt_room + (d.stq_dq_bytes > 0 ? 0 : prefillp::ahead_bytes(d)) + prefillp::kMargin + mod_room +
               (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
-    r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
     r.modules = mod_room;
     return r;
 }

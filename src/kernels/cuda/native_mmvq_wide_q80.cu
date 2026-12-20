@@ -1,4 +1,4 @@
-// Wide-column (ncols > 8) Q8_0 MMVQ on int8 tensor cores (mma.sync.aligned.m16n8k32.s8).
+// Wide-column (ncols >= 4 in fast-wide mode, ncols > 8 in exact mode) Q8_0 MMVQ on int8 tensor cores (mma.sync.aligned.m16n8k32.s8).
 //
 // Exact mode (native_mmvq_fast_wide() == false, default):
 // Each CTA computes 16 output rows x (8 * NTILES) columns (NTILES in {1, 2, 4}).
@@ -345,7 +345,7 @@ bool launch_q80_fast_wide(const void* weights, const void* x_q8_1, float* y,
         return try_nt(std::integral_constant<int, 6>{});
     if (ncols > 16 && gy32 <= 65535u && std::size_t(gx) * gy32 >= min_ctas)
         return try_nt(std::integral_constant<int, 4>{});
-    if (gy16 <= 65535u && std::size_t(gx) * gy16 >= min_ctas)
+    if (ncols > 8 && gy16 <= 65535u && std::size_t(gx) * gy16 >= min_ctas)
         return try_nt(std::integral_constant<int, 2>{});
     return try_nt(std::integral_constant<int, 1>{});
 }

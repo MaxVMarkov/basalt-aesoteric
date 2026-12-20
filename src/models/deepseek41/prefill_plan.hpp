@@ -18,6 +18,7 @@ constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
+constexpr uint64_t kSplitShareHeadroom = 384ull << 20;   // partner VRAM headroom kept beside free_floor for split prefill shares
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
@@ -56,6 +57,21 @@ struct Dims {
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
 };
+
+/// Standing short/concurrent chunk size: STQ/EXL3 packs use kShortPrompt (2048) because their staging ring holds
+/// one expert instead of 32, doubling concurrent prefill throughput at bounded VRAM headroom; MMQ keeps kShortChunk.
+inline int short_chunk(const Dims& d) { return d.stq_dq_bytes > 0 ? kShortPrompt : kShortChunk; }
+
+/// Whether restricting STQ peer execution to large experts (> kStqPeerFusedRows) to unlock half-size FP16 x_copy
+/// pays for itself. Always true when peer only allocated FP16 d_x_. Otherwise true only when pulling small peer
+/// experts costs less than half the FP16 x_copy savings AND small RAM experts do not exceed the FP16 x_copy savings
+/// (preventing split/peer offload starvation when most active experts have <= kStqPeerFusedRows).
+inline bool stq_peer_prefer_f16_x(bool fp16_x_only, uint64_t fused_peer_bytes, uint64_t fused_ram_bytes,
+                                  uint64_t x_f16_bytes) {
+    if (fp16_x_only) return true;
+    if (fused_ram_bytes > x_f16_bytes) return false;
+    return fused_peer_bytes == 0 || fused_peer_bytes * 2 < x_f16_bytes;
+}
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
