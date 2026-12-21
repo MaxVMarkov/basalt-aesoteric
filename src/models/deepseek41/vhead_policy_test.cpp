@@ -1,4 +1,5 @@
-// src/models/deepseek41/vhead_policy_test.cpp - CPU unit test for Q6_K verify-head dispatch guards and lazy fallback.
+// src/models/deepseek41/vhead_policy_test.cpp - CPU unit test for Q6_K/Q8_0 verify-head dispatch guards, proxy
+// sizing, VRAM gating, and lazy exact fallback.
 #include "models/deepseek41/vhead_policy.hpp"
 
 #include <algorithm>
@@ -236,28 +237,94 @@ int main() {
         CHECK(!bad.ensure_exact([](int, std::string&) { return true; }, err) && !err.empty());
     }
 
-    // 4. Post-tier zero-slot-loss VRAM gating (vhead_proxy_fits)
+    // 4. Supported head types, pre-allocation headroom gating (vhead_prealloc_fits), and post-tier fallback
+    //    (vhead_proxy_fits)
     {
+        // Supported output.weight GGML types (Q6_K=14, Q8_0=8)
+        CHECK(vhead_type_supported(14));   // Q6_K
+        CHECK(vhead_type_supported(8));    // Q8_0
+        CHECK(!vhead_type_supported(30));  // BF16
+        CHECK(!vhead_type_supported(13));  // Q5_K
+
         constexpr uint64_t kMiB = 1ull << 20;
+        constexpr uint64_t kGiB = 1ull << 30;
+        // 5120 x 129280 proxy (206,848,000 B = 197.27 MiB) + main ws (256 KiB) + DSpark ws (256 KiB) + 8 sessions
+        constexpr uint64_t kNeed5120 = 206848000ull + 512ull * 1024ull + 8ull * 20480ull;
+
+        // 4a. Pre-allocation gate (vhead_prealloc_fits): enables on large partial-residency GPUs (<= 2% expert VRAM),
+        //     stays off on tight 24 GiB cards and when explicit_tier_cap is set.
+        {
+            // Local 3x48 GiB A6000 Stage 2: ~35 GiB expert VRAM (~0.56% cost) -> fits
+            VheadPreallocBudget local3x;
+            local3x.has_vhead_head = true;
+            local3x.explicit_tier_cap = false;
+            local3x.free_floor = 1 * kGiB;
+            local3x.homes_reserve = 3 * kGiB;
+            local3x.free_bytes = local3x.free_floor + local3x.homes_reserve + 35 * kGiB;
+            local3x.need_bytes = kNeed5120;
+            CHECK(vhead_prealloc_fits(local3x));
+
+            // Nebius 1x96 GiB RTX PRO 6000: ~75 GiB expert VRAM (~0.26% cost) -> fits
+            VheadPreallocBudget nebius1x = local3x;
+            nebius1x.free_bytes = nebius1x.free_floor + nebius1x.homes_reserve + 75 * kGiB;
+            CHECK(vhead_prealloc_fits(nebius1x));
+
+            // Tight 24 GiB single GPU: ~8 GiB expert VRAM (< 50 * 198 MiB = 9.67 GiB) -> off (0 displaced slots)
+            VheadPreallocBudget tight24 = local3x;
+            tight24.free_bytes = tight24.free_floor + tight24.homes_reserve + 8 * kGiB;
+            CHECK(!vhead_prealloc_fits(tight24));
+
+            // Explicit tier cap (--expert-cache / --diag-tier-vram) -> defers to post-tier check
+            VheadPreallocBudget capped = local3x;
+            capped.explicit_tier_cap = true;
+            CHECK(!vhead_prealloc_fits(capped));
+
+            // Exact 50x boundary: 50 * need fits, 50 * need - 1 does not
+            VheadPreallocBudget edge = local3x;
+            edge.need_bytes = 200 * kMiB;
+            edge.free_bytes = edge.free_floor + edge.homes_reserve + 50 * edge.need_bytes;
+            CHECK(vhead_prealloc_fits(edge));
+            edge.free_bytes -= 1;
+            CHECK(!vhead_prealloc_fits(edge));
+
+            // Underflow & guard checks: !has_vhead_head, need_bytes == 0, free <= floor, above_floor <= homes_reserve
+            VheadPreallocBudget bad = local3x;
+            bad.has_vhead_head = false;
+            CHECK(!vhead_prealloc_fits(bad));
+            bad = local3x;
+            bad.need_bytes = 0;
+            CHECK(!vhead_prealloc_fits(bad));
+            bad = local3x;
+            bad.free_bytes = bad.free_floor;
+            CHECK(!vhead_prealloc_fits(bad));
+            bad = local3x;
+            bad.free_bytes = bad.free_floor + bad.homes_reserve;
+            CHECK(!vhead_prealloc_fits(bad));
+            bad = local3x;
+            bad.need_bytes = UINT64_MAX;
+            CHECK(!vhead_prealloc_fits(bad));
+        }
+
+        // 4b. Post-tier fallback gate (vhead_proxy_fits): zero displaced expert slots
         VheadProxyBudget b;
-        b.has_q6k_head = true;
+        b.has_vhead_head = true;
         b.all_experts_on_gpu = true;
         b.free_bytes = 670 * kMiB;
         b.free_floor = 0;
         b.headroom_bytes = 256 * kMiB;
-        b.proxy_bytes = 198 * kMiB;
+        b.proxy_bytes = kNeed5120;
         CHECK(vhead_proxy_fits(b));
 
-        // Non-Q6_K head or zero proxy bytes -> off
+        // Non-Q6_K/Q8_0 head or zero proxy bytes -> off
         {
             VheadProxyBudget t = b;
-            t.has_q6k_head = false;
+            t.has_vhead_head = false;
             CHECK(!vhead_proxy_fits(t));
             t = b;
             t.proxy_bytes = 0;
             CHECK(!vhead_proxy_fits(t));
         }
-        // Tight / partial-resident auto-sized card -> off even with spare bytes below one expert slot/layer
+        // Tight / partial-resident auto-sized card -> post-tier check stays off
         {
             VheadProxyBudget t = b;
             t.all_experts_on_gpu = false;
@@ -268,6 +335,7 @@ int main() {
         // Full-resident card with insufficient headroom above free_floor -> off
         {
             VheadProxyBudget t = b;
+            t.proxy_bytes = 198 * kMiB;
             t.free_bytes = 450 * kMiB;   // < 256 + 198 = 454 MiB
             CHECK(!vhead_proxy_fits(t));
             t.free_bytes = 454 * kMiB;   // exact boundary -> fits
@@ -283,6 +351,7 @@ int main() {
         // Explicit tier cap (--expert-cache / --diag-tier-vram) enables only when full headroom + proxy fit
         {
             VheadProxyBudget t = b;
+            t.proxy_bytes = 198 * kMiB;
             t.all_experts_on_gpu = false;
             t.explicit_tier_cap = true;
             t.headroom_bytes = 512 * kMiB;
