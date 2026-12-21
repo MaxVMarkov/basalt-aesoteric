@@ -429,7 +429,7 @@ add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models
   src/models/deepseek41/session_state.cpp src/models/deepseek41/session_step.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
-  src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_moe_kernels.cu
+  src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_cand_kernels.cu src/models/deepseek41/dspark_moe_kernels.cu
   src/models/deepseek41/dfly_meta.cpp src/models/deepseek41/dfly.cpp src/models/deepseek41/dfly_kernels.cu
   src/models/deepseek41/proj_edit.cpp src/models/deepseek41/proj_edit.cu
   src/models/deepseek41/weight_override.cpp)
@@ -643,6 +643,12 @@ if(BUILD_TESTING)
   target_include_directories(ds41_dspark_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(ds41_dspark_parity PRIVATE model_deepseek41 ${_gpu_runtime_target})
   basalt_gpu_test(NAME ds41_dspark_parity COMMAND ds41_dspark_parity)
+  # candidate-scoped DSpark Markov bias/sample, overflow/empty fallbacks, and vhead candidate emission (GPU)
+  add_executable(ds41_dspark_cand_parity tests/models/deepseek41/dspark_cand_parity.cpp)
+  target_include_directories(ds41_dspark_cand_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(ds41_dspark_cand_parity PRIVATE model_deepseek41 warnings ${_gpu_runtime_target})
+  basalt_gpu_test(NAME ds41_dspark_cand_parity COMMAND ds41_dspark_cand_parity)
+  set_tests_properties(ds41_dspark_cand_parity PROPERTIES SKIP_RETURN_CODE 77)
   # the DFly2 drafter's metadata, MXFP4 repacking, geometry validation, and tap indexing (no GPU)
   add_executable(ds41_dfly_test src/models/deepseek41/dfly_test.cpp src/models/deepseek41/dfly_meta.cpp)
   target_include_directories(ds41_dfly_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
