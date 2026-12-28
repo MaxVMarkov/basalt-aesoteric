@@ -171,13 +171,8 @@ uint64_t MappedFile::release(uint64_t off, uint64_t len) const {
 
 LockResult lock_view(void* p, uint64_t bytes, const LockProgress& progress) {
     if (p != nullptr && bytes != 0) {
-        const long ps = sysconf(_SC_PAGE_SIZE);
-        if (ps > 0) {
-            const uintptr_t page = (uintptr_t) ps;
-            const uintptr_t base = (uintptr_t) p & ~(page - 1);
-            const uint64_t pad = (uint64_t) ((uintptr_t) p - base);
-            if (bytes <= UINT64_MAX - pad) (void) madvise((void*) base, (size_t) (bytes + pad), MADV_WILLNEED);
-        }
+        if (!progress) (void) populate_read(p, bytes);
+        else advise_willneed(p, bytes);
     }
     return lock_resident(p, bytes, progress);
 }
