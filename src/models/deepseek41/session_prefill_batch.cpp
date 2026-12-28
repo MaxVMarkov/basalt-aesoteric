@@ -205,8 +205,11 @@ batch_prefill_ready:
                     cur.clear();
                     cur_sum = 0;
                 }
-                for (int off = 0; off < nt; off += cap)
-                    waves.push_back({{i, off, std::min(cap, nt - off)}});
+                for (int off = 0; off < nt;) {
+                    const int step = prefillp::even_tail_chunk(nt - off, cap);
+                    waves.push_back({{i, off, step}});
+                    off += step;
+                }
             } else {
                 if (cur_sum + nt > cap && !cur.empty()) {
                     waves.push_back(std::move(cur));
@@ -313,6 +316,12 @@ batch_prefill_ready:
         for (const SegSlice& sl : wave) {
             Session* s = segs[(size_t) sl.seg_idx];
             s->kv_valid_ = (int64_t) s->hist_.size();
+            if (prefill_->left_rows() && sl.len > kWindowSlots) {
+                const model::PrefillRequest& r = reqs[sl.seg_idx];
+                const int64_t seg_whole =
+                    prefillp::batch_pruned_whole_from(r.pos + sl.off + sl.len, kWindow, kWindowSlots);
+                s->whole_from_ = std::max(s->whole_from_, seg_whole);
+            }
         }
         done_tokens += wave_tokens;
     }
