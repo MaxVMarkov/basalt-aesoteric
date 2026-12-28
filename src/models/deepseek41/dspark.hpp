@@ -12,6 +12,7 @@
 #pragma once
 
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/dspark_policy.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -69,12 +70,9 @@ std::vector<std::vector<int>> dspark_kept_experts(const std::vector<std::pair<in
 std::vector<std::vector<int>> dspark_ranked_experts(const std::vector<std::pair<int32_t, int32_t>>& ranked, int stages,
                                                     int experts, int keep);
 
-/// Exact DSpark VRAM footprint estimate (weights + expert cache slab, and total including scratch slab + graph
-/// headroom) for both head-card placement (`head_on_main = true`) and non-head-card placement (`output.weight` copy).
-/// Accounts for zero-copy mapped Markov tables, contiguous slab packing, and the dynamic GPU LRU cache.
-bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64_t avail_vram,
-                       uint64_t& weights_head, uint64_t& total_head,
-                       uint64_t& weights_other, uint64_t& total_other, std::string& err);
+/// Extracts static DSpark GGUF/slab geometry once so split planners can size any candidate stage via
+/// `dspark_vram_for_stage()` without re-opening the pack.
+bool dspark_pack_sizes(const Pack& pack, int sessions, DsparkPackSizes& out, std::string& err);
 
 class DsparkDrafter {
 public:

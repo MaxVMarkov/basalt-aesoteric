@@ -661,10 +661,6 @@ bool step_nstage_ring(Runtime& rt, Runtime::SplitPipe& pipe,
     const double emit_ms = std::max(0.0, rt.gap_emit_ms - emit0);
     const double post_ms =
         std::max(0.0, std::chrono::duration<double, std::milli>(tick1 - stage_end).count() - emit_ms);
-    const double effective_stage_ms = std::max(fin->max_stage_ms, fin->last_stage_ms + post_ms);
-    if (draft_ok && !any_fin && !fin->ss.empty() && !fin->ss[0]->window_cold() && effective_stage_ms > 0.0) {
-        pipe.observe_stage_ms((int) fin->slots.size(), effective_stage_ms);
-    }
     const double stage_wall_ms = std::chrono::duration<double, std::milli>(std::min(stage_end, tick1) - tick0).count();
     const double tick_wall_ms = std::chrono::duration<double, std::milli>(tick1 - tick0).count();
     const double max_off = std::max(fin->last_stage_offload_ms, pipe.take_max_worker_offload_ms());
@@ -685,9 +681,19 @@ bool step_nstage_ring(Runtime& rt, Runtime::SplitPipe& pipe,
         rt.gap_work_ms += pause_ms;
         rt.decode_busy_s += pause_ms / 1000.0;
     }
+    // Capture async draft_end() wait inside end_pipe_job() so m=1 (async draft_begin + sync draft_end) and
+    // m>=2 (sync draft_batch) report identical end-to-end stage costs in SplitPipeStageCost (decode_busy_s
+    // excludes drafting symmetrically for both, matching batch_round.cpp and decode_loop.hpp).
+    const double work_before_end = rt.gap_work_ms;
     if (!end_pipe_job(rt, *fin)) {
         pipe.abort_ring(/*print_err=*/false);
         return false;
+    }
+    const double end_draft_ms = std::max(0.0, rt.gap_work_ms - work_before_end);
+    const double effective_stage_ms = std::max(fin->max_stage_ms, fin->last_stage_ms + post_ms + end_draft_ms);
+    const double rt_ms = fin->win_ms + post_ms + end_draft_ms;
+    if (!any_fin && !fin->ss.empty() && !fin->ss[0]->window_cold() && effective_stage_ms > 0.0) {
+        pipe.observe_stage_ms((int) fin->slots.size(), effective_stage_ms, rt_ms);
     }
     return true;
 }

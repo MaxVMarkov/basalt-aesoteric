@@ -1,6 +1,7 @@
 // src/models/deepseek41/context_policy_test.cpp - the context a DeepSeek run gets from --max-context, the model's
 // maximum and the free memory (host only).
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/dspark_policy.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/program/options.hpp"
@@ -231,13 +232,22 @@ int main() {
         // Draft-aware multi-stage balance scoring (SplitStageBalance):
         // Accounts for head + DSpark drafter compute weight on drafter_card while strictly enforcing VRAM fits().
         {
+            CHECK(std::fabs(dspark_stage_layer_weight(128, 128) - kDsparkStageLayerWeight) < 1e-6);
+            CHECK(std::fabs(dspark_stage_layer_weight(128, 0) - kDsparkStageLayerWeight) < 1e-6);
+            CHECK(std::fabs(dspark_stage_layer_weight(0, 128) -
+                            (kDsparkStageLayerWeight + kDsparkPcieMissLayerPenalty)) < 1e-6);
+            CHECK(dspark_stage_layer_weight(0, 128) > dspark_stage_layer_weight(8, 128));
+            CHECK(dspark_stage_layer_weight(8, 128) > kDsparkStageLayerWeight + 5.5);
+            CHECK(dspark_stage_layer_weight(8, 128) > dspark_stage_layer_weight(32, 128));
+            CHECK(dspark_stage_layer_weight(32, 128) > dspark_stage_layer_weight(128, 128));
+
             SplitStageBalance bal3{};
             bal3.active = true;
-            bal3.extra_layers[2] = kHeadStageLayerWeight + kDsparkStageLayerWeight;  // head + DSpark on Stage 2
+            bal3.extra_layers[2] = kHeadStageLayerWeight + dspark_stage_layer_weight(128, 128);  // head + VRAM DSpark
             bal3.bw[0] = bal3.bw[1] = bal3.bw[2] = 768.0;
 
             // Even when byte-only `wanted` skews toward 26 or 31 (which raw L1 snapping turned into unbalanced
-            // 14|10|16 or 14|18|8), draft-aware balance picks 14|14|12 (effective 14.0 | 14.0 | 14.5).
+            // 14|10|16 or 14|18|8), VRAM-resident DSpark balance picks 14|14|12 (effective 14.0 | 14.0 | 16.0).
             CHECK(snap_split_cuts(40, 3, {0, 14, 26}, always_fits, snapped, true, &bal3) &&
                   snapped == std::vector<int>({0, 14, 28}));
             CHECK(snap_split_cuts(40, 3, {0, 15, 31}, always_fits, snapped, true, &bal3) &&
@@ -245,10 +255,10 @@ int main() {
             double loads[kMaxSplitCards] = {};
             const double bn = split_cut_stage_loads(40, 3, snapped, bal3, loads);
             CHECK(std::fabs(loads[0] - 14.0) < 1e-6 && std::fabs(loads[1] - 14.0) < 1e-6 &&
-                  std::fabs(loads[2] - 14.5) < 1e-6 && std::fabs(bn - 14.5) < 1e-6);
+                  std::fabs(loads[2] - 16.0) < 1e-6 && std::fabs(bn - 16.0) < 1e-6);
 
             // Strictly respects VRAM feasibility: when Stage 2 cannot fit 12 layers + drafter (reject_28),
-            // falls back to {0, 14, 32} (14|18|8, bottleneck 18.0 < 14|10|16's 18.5).
+            // falls back to {0, 14, 32} (14|18|8, bottleneck 18.0 < 14|10|16's 20.0).
             CHECK(snap_split_cuts(40, 3, {0, 14, 28}, reject_28, snapped, true, &bal3) &&
                   snapped == std::vector<int>({0, 14, 32}));
             // When Stage 1 also cannot hold 18 layers, falls back further to {0, 14, 24} (14|10|16).
@@ -256,8 +266,27 @@ int main() {
             CHECK(snap_split_cuts(40, 3, {0, 14, 28}, reject_28_and_32, snapped, true, &bal3) &&
                   snapped == std::vector<int>({0, 14, 24}));
 
-            // Asymmetric bandwidth (faster Stage 1) shifts 4 layers off Stage 2 + DSpark onto Stage 1 (14|18|8)
-            // to equalize normalized stage loads (~14.0 vs 14.5 for 14|14|12).
+            // PCIe-spilled DSpark (8/128 LRU on tight VRAM or explicit --draft-experts 8):
+            // effective extra load is 1.25 + 8.75 = 10.0 layers, shifting 3-GPU split to 14|18|8 (14|18|18 vs 14|14|22).
+            SplitStageBalance bal3_pcie{};
+            bal3_pcie.active = true;
+            bal3_pcie.extra_layers[2] = kHeadStageLayerWeight + dspark_stage_layer_weight(8, 128);
+            bal3_pcie.bw[0] = bal3_pcie.bw[1] = bal3_pcie.bw[2] = 768.0;
+            CHECK(snap_split_cuts(40, 3, {0, 14, 28}, always_fits, snapped, true, &bal3_pcie) &&
+                  snapped == std::vector<int>({0, 14, 32}));
+            // Strictly respects VRAM feasibility: if Stage 1 cannot hold 18 layers (reject_32), falls back to
+            // {0, 20, 36} (20|16|4+10, bottleneck 20.0 < 14|14|22's 22.0); if every stage is capped at <= 14 layers,
+            // falls back cleanly to {0, 14, 28} (14|14|12).
+            const auto reject_32 = [](const std::vector<int>& c) { return c[2] != 32; };
+            CHECK(snap_split_cuts(40, 3, {0, 14, 28}, reject_32, snapped, true, &bal3_pcie) &&
+                  snapped == std::vector<int>({0, 20, 36}));
+            const auto max_14_layers = [](const std::vector<int>& c) {
+                return c[1] <= 14 && (c[2] - c[1]) <= 14 && (40 - c[2]) <= 14;
+            };
+            CHECK(snap_split_cuts(40, 3, {0, 14, 28}, max_14_layers, snapped, true, &bal3_pcie) &&
+                  snapped == std::vector<int>({0, 14, 28}));
+
+            // Asymmetric bandwidth (faster Stage 1) shifts 4 layers off Stage 2 + DSpark onto Stage 1 (14|18|8).
             SplitStageBalance asym_bw = bal3;
             asym_bw.bw[0] = 768.0;
             asym_bw.bw[1] = 1000.0;
@@ -265,12 +294,161 @@ int main() {
             CHECK(snap_split_cuts(40, 3, {0, 14, 28}, always_fits, snapped, true, &asym_bw) &&
                   snapped == std::vector<int>({0, 14, 32}));
 
-            // 4-stage split with head + DSpark balances to 8|12|12|8+draft ({0, 8, 20, 32}, bottleneck 12.0).
+            // 2-stage split with head on Card 1 and VRAM DSpark on Card 0 stays at 20|20 ({0, 20}).
+            SplitStageBalance bal2{};
+            bal2.active = true;
+            bal2.extra_layers[0] = dspark_stage_layer_weight(128, 128);
+            bal2.extra_layers[1] = kHeadStageLayerWeight;
+            CHECK(snap_split_cuts(40, 2, {0, 19}, always_fits, snapped, false, &bal2) &&
+                  snapped == std::vector<int>({0, 20}));
+
+            // 4-stage split with head + VRAM DSpark balances to 8|12|12|8 ({0, 8, 20, 32}, bottleneck 12.0);
+            // PCIe-spilled 8/128 shifts further to 8|12|16|4 ({0, 8, 20, 36}, bottleneck 16.0 < 18.0).
             SplitStageBalance bal4{};
             bal4.active = true;
-            bal4.extra_layers[3] = kHeadStageLayerWeight + kDsparkStageLayerWeight;
+            bal4.extra_layers[3] = kHeadStageLayerWeight + dspark_stage_layer_weight(128, 128);
             CHECK(snap_split_cuts(40, 4, {0, 8, 14, 28}, always_fits, snapped, true, &bal4) &&
                   snapped == std::vector<int>({0, 8, 20, 32}));
+            SplitStageBalance bal4_pcie{};
+            bal4_pcie.active = true;
+            bal4_pcie.extra_layers[3] = kHeadStageLayerWeight + dspark_stage_layer_weight(8, 128);
+            CHECK(snap_split_cuts(40, 4, {0, 8, 14, 28}, always_fits, snapped, true, &bal4_pcie) &&
+                  snapped == std::vector<int>({0, 8, 20, 36}));
+
+            // Closed-loop per-candidate stage-aware DSpark sizing vs naive pre-snap heuristic:
+            // Note: planner `room - raw_dense - reserve` is a close estimate of runtime `free_vram` (within a few MiB
+            // of slab/granule alignment); this test verifies that evaluating DSpark per candidate cut eliminates the
+            // multi-GiB pre-snap vs post-snap jump and catches post-snap VRAM overflow inside `fits`.
+            using basalt::models::deepseek41::DsparkPackSizes;
+            using basalt::models::deepseek41::DsparkStageSizing;
+            using basalt::models::deepseek41::dspark_vram_for_stage;
+            DsparkPackSizes psz{};
+            psz.dense_weight_slab_bytes = 420ull * M;
+            psz.markov_total_bytes = 2ull * 129280ull * 256ull * 2ull;
+            psz.expert_mat_bytes = 2304ull * 160ull * 17ull;
+            psz.head_copy_bytes = 600ull * M;
+            psz.scratch_slab_lru_bytes = 40ull * M;
+            psz.scratch_slab_full_bytes = 38ull * M;
+            const uint64_t kLayerDense = 160ull * M;
+            const uint64_t kGlobalHead = 650ull * M;
+            const uint64_t kReserve = 512ull * M;
+            const uint64_t kLayerExp = 4600ull * M;
+
+            // 1. Reproduce the naive pre-snap feedback bug on 3x40 GiB: pre-snap heuristic sizes DSpark for 12 head
+            //    layers (~50/128 LRU, no VRAM Markov), snaps {0, 14, 28} -> {0, 14, 32} (8 head layers), where
+            //    runtime then jumps to 128/128 + VRAM Markov (> 3 GiB unbudgeted surprise).
+            {
+                const uint64_t room_40 = 40 * GiB;
+                const auto eval_40 = [&](int lo, int hi) -> DsparkStageSizing {
+                    const uint64_t dense = (uint64_t) (hi - lo) * kLayerDense + kGlobalHead;
+                    const uint64_t avail = room_40 > dense + kReserve ? room_40 - dense - kReserve : 0;
+                    return dspark_vram_for_stage(psz, -1, avail, (uint64_t) (hi - lo) * kLayerExp, true);
+                };
+                const DsparkStageSizing naive_pre = eval_40(28, 40);  // pre-snap 12-layer heuristic
+                CHECK(naive_pre.cache_cap < 128 && !naive_pre.markov_in_vram);
+                SplitStageBalance naive_bal{};
+                naive_bal.active = true;
+                naive_bal.bw[0] = naive_bal.bw[1] = naive_bal.bw[2] = 768.0;
+                naive_bal.extra_layers[2] = kHeadStageLayerWeight + dspark_stage_layer_weight(naive_pre.cache_cap, 128);
+                std::vector<int> naive_cut;
+                CHECK(snap_split_cuts(40, 3, {0, 14, 28}, always_fits, naive_cut, true, &naive_bal));
+                CHECK(naive_cut == std::vector<int>({0, 14, 32}));
+                const DsparkStageSizing naive_post_runtime = eval_40(naive_cut[2], 40);
+                CHECK(naive_post_runtime.cache_cap == 128 && naive_post_runtime.markov_in_vram);
+                CHECK(naive_post_runtime.total_bytes > naive_pre.total_bytes + 3 * GiB);
+
+                // Under a tight KV floor (e.g. --kv-pool full leaving 5 GiB above base for dense+head+DSpark),
+                // naive `fits` accepts {0, 14, 32} using `naive_pre.total_bytes`, while runtime expands past room_40!
+                const uint64_t kv_floor_head = room_40 - (8 * kLayerDense + kGlobalHead + naive_pre.total_bytes + 1 * GiB);
+                const auto naive_fits = [&](const std::vector<int>& first) {
+                    const int h_lo = first[2];
+                    return (uint64_t) (40 - h_lo) * kLayerDense + kGlobalHead + kv_floor_head + naive_pre.total_bytes <= room_40;
+                };
+                CHECK(naive_fits(naive_cut));
+                CHECK((uint64_t) (40 - naive_cut[2]) * kLayerDense + kGlobalHead + kv_floor_head +
+                          naive_post_runtime.total_bytes > room_40);
+
+                // Per-candidate `card_extra_layers` + `fits_dyn` sees the 8-layer 128/128 expansion inside `fits_dyn`,
+                // rejects {0, 14, 32}, and chooses {0, 14, 28} where post-snap DSpark actually fits!
+                SplitStageBalance dyn_bal{};
+                dyn_bal.active = true;
+                dyn_bal.bw[0] = dyn_bal.bw[1] = dyn_bal.bw[2] = 768.0;
+                dyn_bal.card_extra_layers = [&](int k, int lo, int hi) {
+                    if (k != 2) return 0.0;
+                    return kHeadStageLayerWeight + dspark_stage_layer_weight(eval_40(lo, hi).cache_cap, 128);
+                };
+                DsparkStageSizing budgeted_winner{};
+                const auto dyn_fits = [&](const std::vector<int>& first) {
+                    const int h_lo = first[2];
+                    const DsparkStageSizing s = eval_40(h_lo, 40);
+                    const bool ok = (uint64_t) (40 - h_lo) * kLayerDense + kGlobalHead + kv_floor_head + s.total_bytes <= room_40;
+                    if (ok) budgeted_winner = s;
+                    return ok;
+                };
+                std::vector<int> dyn_cut;
+                CHECK(snap_split_cuts(40, 3, {0, 14, 28}, dyn_fits, dyn_cut, true, &dyn_bal));
+                CHECK(dyn_cut == std::vector<int>({0, 14, 28}));
+                const DsparkStageSizing dyn_post = eval_40(dyn_cut[2], 40);
+                CHECK(budgeted_winner.cache_cap == dyn_post.cache_cap &&
+                      budgeted_winner.total_bytes == dyn_post.total_bytes);
+                CHECK((uint64_t) (40 - dyn_cut[2]) * kLayerDense + kGlobalHead + kv_floor_head + dyn_post.total_bytes <= room_40);
+            }
+
+            // 2. Verify converged cuts and post-snap budget consistency across 3x48, 3x40, 3x32, 3x24, and 4x24 GiB.
+            const auto verify_closed_loop = [&](int nc, uint64_t room_gib, const std::vector<int>& want_init,
+                                                const std::vector<int>& expect_cut, bool expect_full_vram) {
+                const uint64_t room_b = room_gib * GiB;
+                const auto eval_stage = [&](int k, int lo, int hi) -> DsparkStageSizing {
+                    const uint64_t dense = (uint64_t) (hi - lo) * kLayerDense + (k == nc - 1 ? kGlobalHead : 0);
+                    const uint64_t avail = room_b > dense + kReserve ? room_b - dense - kReserve : 0;
+                    const uint64_t sexp = (uint64_t) (hi - lo) * kLayerExp;
+                    return dspark_vram_for_stage(psz, -1, avail, sexp, k == nc - 1);
+                };
+                SplitStageBalance dyn{};
+                dyn.active = true;
+                for (int k = 0; k < nc; ++k) dyn.bw[k] = 768.0;
+                dyn.card_extra_layers = [&](int k, int lo, int hi) {
+                    if (k != nc - 1) return 0.0;
+                    return kHeadStageLayerWeight + dspark_stage_layer_weight(eval_stage(k, lo, hi).cache_cap, 128);
+                };
+                DsparkStageSizing chosen_budget{};
+                const auto fits_dyn = [&](const std::vector<int>& first) {
+                    DsparkStageSizing head_s{};
+                    for (int k = 0; k < nc; ++k) {
+                        const int lo = first[(size_t) k];
+                        const int hi = k + 1 < nc ? first[(size_t) k + 1] : 40;
+                        uint64_t need = (uint64_t) (hi - lo) * kLayerDense + (k == nc - 1 ? kGlobalHead : 0) + GiB;
+                        if (k == nc - 1) {
+                            head_s = eval_stage(k, lo, hi);
+                            need += head_s.total_bytes;
+                        }
+                        if (need > room_b) return false;
+                    }
+                    chosen_budget = head_s;
+                    return true;
+                };
+                std::vector<int> cut_out;
+                CHECK(snap_split_cuts(40, nc, want_init, fits_dyn, cut_out, true, &dyn));
+                CHECK(cut_out == expect_cut);
+                const int head_lo = cut_out[(size_t) (nc - 1)];
+                const DsparkStageSizing post_snap = eval_stage(nc - 1, head_lo, 40);
+                CHECK(chosen_budget.cache_cap == post_snap.cache_cap &&
+                      chosen_budget.total_bytes == post_snap.total_bytes &&
+                      chosen_budget.markov_in_vram == post_snap.markov_in_vram);
+                if (expect_full_vram) CHECK(chosen_budget.cache_cap == 128 && chosen_budget.markov_in_vram);
+                else CHECK(chosen_budget.cache_cap < 128 && !chosen_budget.markov_in_vram);
+            };
+            verify_closed_loop(3, 48, {0, 14, 28}, {0, 14, 28}, true);       // 3x48 GiB -> 14|14|12, 128/128 VRAM
+            verify_closed_loop(3, 40, {0, 14, 28}, {0, 14, 32}, true);       // 3x40 GiB -> 14|18|8, 128/128 budgeted
+            verify_closed_loop(3, 32, {0, 14, 28}, {0, 14, 32}, false);      // 3x32 GiB -> 14|18|8, partial LRU budgeted
+            verify_closed_loop(3, 24, {0, 14, 28}, {0, 14, 32}, false);      // 3x24 GiB -> 14|18|8, 8/128 budgeted
+            verify_closed_loop(4, 24, {0, 8, 14, 28}, {0, 8, 20, 36}, true); // 4x24 GiB -> 8|12|16|4, 128/128 budgeted
+
+            // 2-GPU non-head drafter Card 0 vs Card 1 head: Card 0 has no global_bytes and sizes from its own room.
+            const DsparkStageSizing c0_64 = dspark_vram_for_stage(psz, -1, 61 * GiB, 20 * kLayerExp, false);
+            const DsparkStageSizing c1_64 = dspark_vram_for_stage(psz, -1, 60 * GiB, 20 * kLayerExp, true);
+            CHECK(c0_64.cache_cap > 8 && c0_64.cache_cap < 128);
+            CHECK(c0_64.total_bytes > c1_64.total_bytes);  // Card 0 budgets its own expanded cache + output.weight copy
         }
 
         // choose_drafter_card_n on 3-stage 14|14|12: prefers head card (card 2) when head has fewer layers (12 < 14)
@@ -286,6 +464,18 @@ int main() {
             // Head card cannot fit drafter -> moves to card with largest bottleneck slots
             const uint64_t tight_head[3] = {46000 * M, 46000 * M, 5000 * M};
             CHECK(choose_drafter_card_n(3, tight_head, base3, slot3.data(), layers3, 3461 * M, 4132 * M, false) == 0);
+            // Per-card drafter_on_card pricing: when head cannot fit and card 0's own DSpark footprint overflows
+            // card 0 while card 1's smaller footprint fits, selector picks card 1 directly without fallback hacks.
+            const uint64_t asym_room[3] = {10000 * M, 10000 * M, 5000 * M};
+            const uint64_t dsp_per_card[3] = {7500 * M, 4500 * M, 3500 * M};
+            CHECK(choose_drafter_card_n(3, asym_room, base3, slot3.data(), layers3, 3500 * M, 7500 * M, false, 8,
+                                        UINT64_MAX, dsp_per_card) == 1);
+            // When both non-head cards fit, per-card footprint affects bottleneck slots: card 1 with a smaller footprint
+            // preserves higher bottleneck slots (26 on card 2 vs 17 on card 0) and wins cleanly.
+            const uint64_t room_both[3] = {14000 * M, 14000 * M, 6500 * M};
+            const uint64_t dsp_c1_smaller[3] = {8000 * M, 2000 * M, 3500 * M};
+            CHECK(choose_drafter_card_n(3, room_both, base3, slot3.data(), layers3, 3500 * M, 8000 * M, false, 8,
+                                        UINT64_MAX, dsp_c1_smaller) == 1);
         }
 
         // split_peer_budgets_n for 3 compute stages sharing 1 peer GPU (4-card split+peer): zero overcommit
