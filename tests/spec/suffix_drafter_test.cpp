@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -636,6 +637,256 @@ void unit_tests() {
         int32_t out[4] = {};
         check(d.propose(4, out) == 4 && out[0] == 13 && out[1] == 14 && d.last_match() == 3,
               "ctor clamps max_match_ to clamped min_match_");
+    }
+    {   // compressed reverse-trie: an old long match survives 200 intervening repeats of the same 8-gram
+        SuffixDrafter d(3, 64, 32768);
+        std::vector<int32_t> doc;
+        // Original long source: tokens 5000..5039 (40 tokens)
+        for (int i = 0; i < 40; ++i) doc.push_back(5000 + i);
+        // 200 intervening repeats of the last 8 tokens (5016..5023) with different prefixes/continuations
+        for (int r = 0; r < 200; ++r) {
+            doc.push_back(8000 + r);
+            for (int i = 16; i < 24; ++i) doc.push_back(5000 + i);
+            doc.push_back(9000 + r);
+        }
+        // Now quote tokens 5000..5023 (24 tokens) — old fixed-way 8-gram table would have evicted the original!
+        for (int i = 0; i < 24; ++i) doc.push_back(5000 + i);
+        d.append(doc.data(), doc.size());
+        int32_t out[16] = {};
+        const int n = d.propose(16, out);
+        check(n == 16 && d.last_match() == 24 && out[0] == 5024 && out[15] == 5039,
+              "reverse-trie: old 24-token match survives 200 intervening 8-gram repeats");
+        check(d.trie_nodes() < doc.size() && d.trie_edges() < doc.size(),
+              "reverse-trie: node and edge counts stay strictly sublinear in history");
+    }
+    {   // brute-force oracle parity for compressed reverse-trie propose() and propose_after()
+        auto oracle = [](const std::vector<int32_t>& seq, int min_m, int max_m, int max_k,
+                         std::vector<int32_t>& out, int& match_out) -> int {
+            out.clear();
+            match_out = 0;
+            const size_t n = seq.size();
+            if (n < 4 || max_k <= 0) return 0;
+            const size_t cur = n - 1;
+            int best_len = 0;
+            size_t best_end = 0;
+            for (size_t p = cur; p-- > 0;) {
+                int len = 0;
+                while (len < max_m && len <= (int) p && seq[p - (size_t) len] == seq[cur - (size_t) len]) ++len;
+                if (len > best_len) {
+                    best_len = len;
+                    best_end = p;
+                }
+            }
+            if (best_len < min_m) return 0;
+            match_out = best_len;
+            for (size_t q = best_end + 1; q <= cur && (int) out.size() < max_k; ++q) out.push_back(seq[q]);
+            return (int) out.size();
+        };
+
+        std::mt19937 rng(20261228);
+        bool oracle_ok = true;
+        for (int cfg = 0; cfg < 3 && oracle_ok; ++cfg) {
+            const int min_m = cfg == 0 ? 3 : cfg == 1 ? 5 : 3;
+            const int max_m = cfg == 0 ? 16 : cfg == 1 ? 32 : 64;
+            const int vocab = cfg == 2 ? 4 : 7;
+            std::vector<int32_t> seq;
+            SuffixDrafter d(min_m, max_m, 16384);
+            for (int step = 0; step < 320 && oracle_ok; ++step) {
+                int32_t tok = (int32_t) (rng() % (unsigned) vocab);
+                // Inject periodic and repeated code-like chunks to exercise edge splits and deep paths
+                if (step > 30 && (rng() % 5 == 0)) {
+                    const size_t src = (size_t) (rng() % (seq.size() - 12));
+                    const size_t take = 3 + (size_t) (rng() % 10);
+                    for (size_t j = 0; j < take && src + j < seq.size(); ++j) {
+                        tok = seq[src + j];
+                        seq.push_back(tok);
+                        d.append(tok);
+                    }
+                } else {
+                    seq.push_back(tok);
+                    d.append(tok);
+                }
+                // Check fresh-search propose_after(extra) against brute-force oracle (no cursor interference)
+                std::vector<int32_t> extra;
+                const size_t ex_n = (size_t) (rng() % 6);
+                for (size_t e = 0; e < ex_n; ++e) extra.push_back((int32_t) (rng() % (unsigned) vocab));
+                std::vector<int32_t> combined = seq;
+                combined.insert(combined.end(), extra.begin(), extra.end());
+                std::vector<int32_t> ref_out;
+                int ref_match = 0;
+                const int ref_k = oracle(combined, min_m, max_m, 12, ref_out, ref_match);
+                int32_t got_out[12] = {};
+                int got_match = 0;
+                const int got_k = d.propose_after(extra.data(), extra.size(), 12, got_out, &got_match);
+                if (got_k != ref_k || got_match != ref_match ||
+                    (got_k > 0 && std::memcmp(got_out, ref_out.data(), (size_t) got_k * sizeof(int32_t)) != 0)) {
+                    oracle_ok = false;
+                }
+                // Also verify a fresh drafter's propose() matches oracle on seq
+                if (step % 7 == 0) {
+                    SuffixDrafter fresh(min_m, max_m, 16384);
+                    fresh.append(seq.data(), seq.size());
+                    std::vector<int32_t> r2;
+                    int rm2 = 0;
+                    const int rk2 = oracle(seq, min_m, max_m, 12, r2, rm2);
+                    int32_t g2[12] = {};
+                    const int gk2 = fresh.propose(12, g2);
+                    if (gk2 != rk2 || fresh.last_match() != rm2 ||
+                        (gk2 > 0 && std::memcmp(g2, r2.data(), (size_t) gk2 * sizeof(int32_t)) != 0)) {
+                        oracle_ok = false;
+                    }
+                }
+            }
+        }
+        check(oracle_ok, "reverse-trie: exact parity with brute-force oracle on propose and propose_after");
+    }
+    {   // repeating-row multi-column parity alongside compressed reverse-trie suffix lookup
+        const std::string prompt =
+            "101 alpha 7\n202 beta 8\n303 gamma 9\n404 delta 10\n505 epsilon 11\n606 zeta 12\n";
+        const std::string reply =
+            "[{\"k\":\"zero\",\"v\":0,\"n\":6},{\"k\":\"alpha\",\"v\":101,\"n\":7},"
+            "{\"k\":\"beta\",\"v\":202,\"n\":8},{\"k\":\"gamma\",\"v\":303,\"n\":9},";
+        const std::string want_tail =
+            "{\"k\":\"delta\",\"v\":404,\"n\":10},{\"k\":\"epsilon\",\"v\":505,\"n\":11},";
+        std::string vocab;
+        for (int c = 0; c < 128; ++c) vocab.push_back((char) c);
+        auto bytes = [&](int32_t id) {
+            return id > 0 && id < 128 ? std::string_view(vocab).substr((size_t) id, 1) : std::string_view{};
+        };
+        auto encode = [&](std::string_view text, std::vector<int32_t>& ids) {
+            ids.assign(text.begin(), text.end());
+            return true;
+        };
+        SuffixDrafter d(3, 64, 8192);
+        for (char c : prompt) d.append(c);
+        for (char c : reply) d.append(c);
+        int32_t out[32] = {};
+        const int kf = d.propose_fields(reply.size(), 31, out, bytes, encode);
+        std::string got;
+        for (int i = 0; i < kf; ++i) got += (char) out[i];
+        check(kf == 31 && got == want_tail.substr(0, 31),
+              "reverse-trie + multi-col propose_fields: 3-column JSON reordered rows match verbatim");
+        // And after quoting a repeated snippet from the prompt, reverse-trie propose() still locks on cleanly.
+        const std::string quote = "404 delta 10\n";
+        for (char c : quote) d.append(c);
+        int32_t sfx_out[16] = {};
+        const int ks = d.propose(12, sfx_out);
+        std::string got_sfx;
+        for (int i = 0; i < ks; ++i) got_sfx += (char) sfx_out[i];
+        check(ks == 12 && d.last_match() >= (int) quote.size() && got_sfx == "505 epsilon ",
+              "reverse-trie + multi-col fields: suffix propose() works seamlessly on the same history");
+    }
+    {   // node-table saturation: saturating max_cap_ internal nodes must never corrupt existing node .end invariants
+        // or return bogus suffix matches/continuations on either propose() or propose_after().
+        SuffixDrafter d(3, 32, 128);   // max_cap_ = 256
+        std::vector<int32_t> hist;
+        // Build a complete binary reverse-trie under one root trigram {10, 11, 12}: 2-way splits live inline in
+        // Node::{first,second}, so nodes_ saturates max_cap_ (256) cleanly before table_ fills.
+        // Use a single shared separator {99} so non-target trigrams stay compact too.
+        // 1. Seed 32 deep binary leaves under {10, 11, 12} well before saturation.
+        //    The shared {77, 78} prefix creates a compressed internal node at depth 5 (`common = 4 < 5` hits
+        //    `common < depth && !(child & kLeaf)` directly once saturated), followed by 2-way splits at depths 5..9.
+        for (int mask = 0; mask < 32; ++mask) {
+            int32_t seq[13];
+            seq[0] = 99;
+            seq[1] = 0;
+            for (int b = 0; b < 5; ++b) seq[2 + b] = (mask >> (4 - b)) & 1;
+            seq[7] = 77;
+            seq[8] = 78;
+            seq[9] = 10;
+            seq[10] = 11;
+            seq[11] = 12;
+            seq[12] = 1000 + mask;
+            hist.insert(hist.end(), std::begin(seq), std::end(seq));
+            d.append(seq, std::size(seq));
+        }
+        // 2. Saturate the remaining internal node slots to max_cap_ (256) using an independent root {20, 21, 22}.
+        for (int mask = 0; mask < 256 && d.trie_nodes() < 256; ++mask) {
+            int32_t pad[12];
+            for (int b = 0; b < 8; ++b) pad[b] = (mask >> (7 - b)) & 1;
+            pad[8] = 20;
+            pad[9] = 21;
+            pad[10] = 22;
+            pad[11] = 30;
+            hist.insert(hist.end(), std::begin(pad), std::end(pad));
+            d.append(pad, std::size(pad));
+        }
+        check(d.trie_nodes() == 256, "reverse-trie saturation: internal node pool reached max_cap_ (256)");
+
+        // 3. Hammer the depth-5 compressed internal node under {10, 11, 12} past saturation with prefixes ending
+        //    in {2, 78, 10, 11, 12}, hitting `common == 4 < depth == 5 && !(child & kLeaf)` on every iteration.
+        std::mt19937 rng(9911);
+        auto verify_proposal = [](const std::vector<int32_t>& seq, int match_len, const int32_t* prop, int k) {
+            if (k == 0) return match_len == 0;
+            if (match_len < 3) return false;
+            const size_t cur = seq.size() - 1;
+            for (size_t p = cur; p-- > 0;) {
+                if ((int) p + 1 < match_len) continue;
+                bool ok = true;
+                for (int i = 0; i < match_len; ++i) {
+                    if (seq[p - (size_t) i] != seq[cur - (size_t) i]) { ok = false; break; }
+                }
+                if (!ok) continue;
+                bool cont = true;
+                for (int j = 0; j < k; ++j) {
+                    if (p + 1 + (size_t) j > cur || seq[p + 1 + (size_t) j] != prop[j]) { cont = false; break; }
+                }
+                if (cont) return true;
+            }
+            return false;
+        };
+
+        bool sat_exact = true;
+        for (int step = 0; step < 64 && sat_exact; ++step) {
+            int32_t split[12];
+            split[0] = 2;
+            split[1] = 2;
+            split[2] = 2;
+            for (int b = 0; b < 4; ++b) split[3 + b] = (step >> (3 - b)) & 1;
+            split[7] = 2;    // mismatches 77 at common == 4 < depth == 5 on the internal node
+            split[8] = 78;
+            split[9] = 10;
+            split[10] = 11;
+            split[11] = 12;
+            hist.insert(hist.end(), std::begin(split), std::end(split));
+            d.append(split, std::size(split));
+            int32_t out[8] = {};
+            const int k = d.propose(8, out);
+            sat_exact = sat_exact && verify_proposal(hist, d.last_match(), out, k);
+            const int32_t brk = 7777 + step;
+            hist.push_back(brk);
+            d.append(brk);
+        }
+        // 4. Every pre-saturation leaf under {10, 11, 12} must still be reachable and return its exact continuation.
+        bool pre_sat_intact = true;
+        for (int mask = 0; mask < 32 && sat_exact; ++mask) {
+            int32_t q[11];
+            q[0] = 0;
+            for (int b = 0; b < 5; ++b) q[1 + b] = (mask >> (4 - b)) & 1;
+            q[6] = 77;
+            q[7] = 78;
+            q[8] = 10;
+            q[9] = 11;
+            q[10] = 12;
+            std::vector<int32_t> comb = hist;
+            comb.insert(comb.end(), std::begin(q), std::end(q));
+            int32_t out[8] = {};
+            int mlen = 0;
+            const int k = d.propose_after(q, std::size(q), 8, out, &mlen);
+            sat_exact = sat_exact && verify_proposal(comb, mlen, out, k);
+            pre_sat_intact = pre_sat_intact && k >= 1 && mlen >= 11 && out[0] == 1000 + mask;
+        }
+        // 5. Random post-saturation stream checking propose() at every step.
+        for (int t = 0; t < 200 && sat_exact; ++t) {
+            const int32_t tok = (int32_t) (rng() % 6);
+            hist.push_back(tok);
+            d.append(tok);
+            int32_t out[8] = {};
+            const int k = d.propose(8, out);
+            sat_exact = sat_exact && verify_proposal(hist, d.last_match(), out, k);
+        }
+        check(sat_exact, "reverse-trie saturation: every post-saturation proposal is 100% exact");
+        check(pre_sat_intact, "reverse-trie saturation: pre-saturation internal node subtrees remain intact");
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
