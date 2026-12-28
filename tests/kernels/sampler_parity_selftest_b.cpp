@@ -226,8 +226,10 @@ void selftest_b(int& bad) {
                 const int k = sampled_k(p.top_k, nv);
                 const std::vector<int> got = rows.sample(p, nullptr);
                 for (int t = 0; t < T; ++t) {
-                    const int want = lists[(size_t) t].ids[(size_t) (k - 1)];
-                    sentinels += (t == 2 && k > 11);
+                    const int want = unsorted_eligible(p, nv)
+                                         ? mirror_pick_unsorted(l.data() + (size_t) t * nv, nv, window_of(hist, H, t, H), p, t)
+                                         : lists[(size_t) t].ids[(size_t) (k - 1)];
+                    sentinels += (t == 2 && k > 11 && !unsorted_eligible(p, nv));
                     ++probes;
                     if (got[(size_t) t] != want) {
                         if (wrong < 8)
@@ -296,7 +298,11 @@ void selftest_b(int& bad) {
                                 const std::vector<int> got = rows.sample(p, st);
                                 for (int t = 0; t < T; ++t) {
                                     const SelList& sl = lists[(size_t) t];
-                                    const int want = mirror_pick_any(sl, k, p, t);
+                                    const int want = unsorted_eligible(p, nv)
+                                                         ? mirror_pick_unsorted(l.data() + (size_t) t * nv, nv,
+                                                                                window_of(hist, H, t, base.penalty_last_n),
+                                                                                p, t)
+                                                         : mirror_pick_any(sl, k, p, t);
                                     ++draws;
                                     int same = 0;
                                     for (int i = 0; i < k; ++i) {
@@ -535,6 +541,189 @@ void selftest_b(int& bad) {
         std::printf("  %-34s %s (%d of %d draws differ)\n", "allow_mask bitmask parity",
                     wrong ? "*** WRONG ***" : "matches", wrong, draws);
         bad += wrong;
+    }
+
+    // 20. 2-launch unsorted OpenAI-default (`top_k=0, top_p=1.0`, `min_p={0.0, 0.05}`) sampler:
+    //     statistical TV distance against exact softmax, exact qprob agreement with sorted wide (`split=3`),
+    //     and CUDA graph capture + replay after `sampler_wide_reserve`.
+    {
+        const int nv = 248320, T = 8;
+        std::mt19937 rng(2026u);
+        std::normal_distribution<float> nd(0.0f, 0.8f);
+        std::vector<float> one((size_t) nv);
+        for (float& x : one) x = nd(rng);
+        const int hot[6] = {17, 4095, 4096, 81920, 129279, 248319};
+        const float boost[6] = {15.5f, 15.1f, 14.8f, 14.3f, 13.9f, 13.2f};
+        for (int i = 0; i < 6; ++i) one[(size_t) hot[i]] = boost[i];
+        std::vector<float> l((size_t) T * nv);
+        for (int t = 0; t < T; ++t) std::copy(one.begin(), one.end(), l.begin() + (size_t) t * nv);
+
+        float* d_l = nullptr;
+        int *d_o = nullptr, *d_q = nullptr;
+        float *d_p0 = nullptr, *d_p3 = nullptr;
+        check(cudaMalloc(&d_l, l.size() * sizeof(float)), "f20 logits");
+        check(cudaMalloc(&d_o, (size_t) T * sizeof(int)), "f20 out");
+        check(cudaMalloc(&d_q, (size_t) T * sizeof(int)), "f20 query");
+        check(cudaMalloc(&d_p0, (size_t) T * sizeof(float)), "f20 p0");
+        check(cudaMalloc(&d_p3, (size_t) T * sizeof(float)), "f20 p3");
+        check(cudaMemcpy(d_l, l.data(), l.size() * sizeof(float), cudaMemcpyHostToDevice), "f20 upload");
+
+        cudaStream_t gs = nullptr;
+        check(cudaStreamCreate(&gs), "f20 stream");
+        check(basalt::kernels::sampler_wide_reserve(nv, gs) ? cudaSuccess : cudaErrorMemoryAllocation, "f20 reserve");
+
+        int f20_bad = 0;
+        for (float min_p : {0.0f, 0.05f}) {
+            basalt::kernels::SamplerParams p;
+            p.top_k = 0; p.top_p = 1.0f; p.min_p = min_p; p.temperature = 0.85f; p.seed = 20260;
+
+            // Exact qprob parity vs split=3 (sorted wide reference) on all 6 hot tokens + 2 tail tokens.
+            int qh[8] = {hot[0], hot[1], hot[2], hot[3], hot[4], hot[5], 0, 12345};
+            check(cudaMemcpy(d_q, qh, sizeof(qh), cudaMemcpyHostToDevice), "f20 q upload");
+            basalt::kernels::sample_tokens_probe(d_l, T, nv, nullptr, 0, p, d_o, d_q, T, d_p0, gs);
+            basalt::kernels::sample_tokens_split(3, d_l, T, nv, nullptr, 0, p, d_o, d_q, T, d_p3, gs);
+            check(cudaStreamSynchronize(gs), "f20 qprob sync");
+            float p0[8] = {}, p3[8] = {};
+            check(cudaMemcpy(p0, d_p0, sizeof(p0), cudaMemcpyDeviceToHost), "f20 p0");
+            check(cudaMemcpy(p3, d_p3, sizeof(p3), cudaMemcpyDeviceToHost), "f20 p3");
+            for (int i = 0; i < 8; ++i)
+                if (std::fabs(p0[i] - p3[i]) > 1e-6f) ++f20_bad;
+
+            // Statistical distribution check over 40,000 draws against p3[].
+            double hist[6] = {};
+            double other = 0.0;
+            const int calls = 5000;
+            std::vector<int> out((size_t) T);
+            for (int c = 0; c < calls; ++c) {
+                p.counter = (uint64_t) c * T;
+                basalt::kernels::sample_tokens(d_l, T, nv, nullptr, 0, p, d_o, gs);
+                check(cudaStreamSynchronize(gs), "f20 draw sync");
+                check(cudaMemcpy(out.data(), d_o, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "f20 draw d2h");
+                for (int t = 0; t < T; ++t) {
+                    int idx = -1;
+                    for (int i = 0; i < 6; ++i) if (out[(size_t) t] == hot[i]) { idx = i; break; }
+                    if (idx >= 0) hist[idx] += 1.0; else other += 1.0;
+                }
+            }
+            const double n_tot = (double) calls * T;
+            double sum_hot = 0.0, tv = 0.0;
+            for (int i = 0; i < 6; ++i) {
+                sum_hot += (double) p3[i];
+                tv += std::fabs(hist[i] / n_tot - (double) p3[i]);
+            }
+            tv = 0.5 * (tv + std::fabs(other / n_tot - std::max(0.0, 1.0 - sum_hot)));
+            if (!(tv < 0.01)) ++f20_bad;
+
+            // CUDA Graph capture + replay parity against eager launch.
+            p.counter = 77777;
+            basalt::kernels::sample_tokens(d_l, T, nv, nullptr, 0, p, d_o, gs);
+            check(cudaStreamSynchronize(gs), "f20 eager sync");
+            std::vector<int> eager_out((size_t) T), graph_out((size_t) T);
+            check(cudaMemcpy(eager_out.data(), d_o, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "f20 eager d2h");
+
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ex = nullptr;
+            check(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal), "f20 cap begin");
+            basalt::kernels::sample_tokens(d_l, T, nv, nullptr, 0, p, d_o, gs);
+            check(cudaStreamEndCapture(gs, &gr), "f20 cap end");
+            check(cudaGraphInstantiate(&ex, gr, 0), "f20 cap inst");
+            check(cudaMemsetAsync(d_o, 0xff, (size_t) T * sizeof(int), gs), "f20 clear");
+            check(cudaGraphLaunch(ex, gs), "f20 cap replay");
+            check(cudaStreamSynchronize(gs), "f20 cap sync");
+            check(cudaMemcpy(graph_out.data(), d_o, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "f20 cap d2h");
+            if (graph_out != eager_out) ++f20_bad;
+            cudaGraphExecDestroy(ex);
+            cudaGraphDestroy(gr);
+        }
+        // Regression: allow_mask bans token 0 and the entire final block (plus all blocks >= 2) while
+        // Philox u -> 1.0 in plain draw, drawn-draft residual (including negative malformed q_p guard),
+        // and rtot <= 0.0 fallback. Every emitted token must be legal and have positive weight.
+        {
+            const int words = (nv + 31) / 32;
+            std::vector<uint32_t> mask((size_t) words, 0u);
+            const int legal[3] = {17, 4095, 4096};   // blocks 0 and 1 only; token 0 and blocks 2..60 banned
+            for (int v : legal) mask[(size_t) (v >> 5)] |= 1u << (v & 31);
+            uint32_t* d_mask = nullptr;
+            int *d_drafts = nullptr, *d_qids = nullptr;
+            float* d_qp = nullptr;
+            constexpr int Q = 4;
+            check(cudaMalloc(&d_mask, mask.size() * sizeof(uint32_t)), "f20 mask");
+            check(cudaMalloc(&d_drafts, (size_t) T * sizeof(int)), "f20 drafts");
+            check(cudaMalloc(&d_qids, (size_t) T * Q * sizeof(int)), "f20 qids");
+            check(cudaMalloc(&d_qp, (size_t) T * Q * sizeof(float)), "f20 qp");
+            check(cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(uint32_t), cudaMemcpyHostToDevice),
+                  "f20 mask h2d");
+
+            // Find a counter whose Philox uniform is within ~1e-5 of 1.0 so the tail-block boundary is hit.
+            uint64_t hi_ctr = 0;
+            float hi_u = 0.0f;
+            for (uint64_t c = 0; c < 400000; ++c) {
+                const float u = host_philox_uniform(20261ull, c);
+                if (u > hi_u) { hi_u = u; hi_ctr = c; }
+                if (hi_u >= 0.99999f) break;
+            }
+            const auto is_legal = [&](int tok) {
+                return tok == legal[0] || tok == legal[1] || tok == legal[2];
+            };
+
+            std::vector<int> drafts((size_t) T, 0);   // banned token 0 -> always rejected
+            std::vector<int> qids_res((size_t) T * Q), qids_zero((size_t) T * Q);
+            std::vector<float> qp_res((size_t) T * Q), qp_zero((size_t) T * Q);
+            for (int t = 0; t < T; ++t) {
+                // Residual case: legal[2] fully covered by q (zero residual in block 1!), legal[0] partially covered,
+                // legal[1] has malformed negative qp (must be clamped to 0, not add mass).
+                qids_res[(size_t) t * Q + 0] = legal[2];  qp_res[(size_t) t * Q + 0] = 1.0f;
+                qids_res[(size_t) t * Q + 1] = legal[0];  qp_res[(size_t) t * Q + 1] = 0.25f;
+                qids_res[(size_t) t * Q + 2] = legal[1];  qp_res[(size_t) t * Q + 2] = -0.5f;
+                qids_res[(size_t) t * Q + 3] = 0;         qp_res[(size_t) t * Q + 3] = 0.0f;
+                // rtot <= 0 fallback case: all legal tokens have q >= p, draft is banned token 0.
+                qids_zero[(size_t) t * Q + 0] = legal[0]; qp_zero[(size_t) t * Q + 0] = 1.0f;
+                qids_zero[(size_t) t * Q + 1] = legal[1]; qp_zero[(size_t) t * Q + 1] = 1.0f;
+                qids_zero[(size_t) t * Q + 2] = legal[2]; qp_zero[(size_t) t * Q + 2] = 1.0f;
+                qids_zero[(size_t) t * Q + 3] = 0;        qp_zero[(size_t) t * Q + 3] = 0.0f;
+            }
+            check(cudaMemcpy(d_drafts, drafts.data(), drafts.size() * sizeof(int), cudaMemcpyHostToDevice),
+                  "f20 drafts h2d");
+            std::vector<int> out((size_t) T);
+            for (float min_p : {0.0f, 0.05f}) {
+                basalt::kernels::SamplerParams p;
+                p.top_k = 0; p.top_p = 1.0f; p.min_p = min_p; p.temperature = 0.85f;
+                p.seed = 20261ull; p.counter = hi_ctr; p.allow_mask = d_mask;
+                // (a) Plain draw with banned tail block and u -> 1.0
+                basalt::kernels::sample_tokens(d_l, T, nv, nullptr, 0, p, d_o, gs);
+                check(cudaStreamSynchronize(gs), "f20 mask plain sync");
+                check(cudaMemcpy(out.data(), d_o, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "f20 mask plain");
+                for (int v : out) if (!is_legal(v)) ++f20_bad;
+
+                // (b) Drawn-draft residual where block 1 has 0 residual weight and blocks 2..60 are banned
+                p.drafts = d_drafts; p.q_ids = d_qids; p.q_p = d_qp; p.q_n = Q; p.n_drawn = T;
+                check(cudaMemcpy(d_qids, qids_res.data(), qids_res.size() * sizeof(int), cudaMemcpyHostToDevice),
+                      "f20 qids_res");
+                check(cudaMemcpy(d_qp, qp_res.data(), qp_res.size() * sizeof(float), cudaMemcpyHostToDevice),
+                      "f20 qp_res");
+                basalt::kernels::sample_tokens(d_l, T, nv, nullptr, 0, p, d_o, gs);
+                check(cudaStreamSynchronize(gs), "f20 mask res sync");
+                check(cudaMemcpy(out.data(), d_o, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "f20 mask res");
+                // Only legal[0] and legal[1] have positive residual weight (legal[2] has q=1.0 => residual 0).
+                for (int v : out) if (v != legal[0] && v != legal[1]) ++f20_bad;
+
+                // (c) Drawn-draft rtot <= 0.0 fallback to plain draw with banned tail block and u -> 1.0
+                check(cudaMemcpy(d_qids, qids_zero.data(), qids_zero.size() * sizeof(int), cudaMemcpyHostToDevice),
+                      "f20 qids_zero");
+                check(cudaMemcpy(d_qp, qp_zero.data(), qp_zero.size() * sizeof(float), cudaMemcpyHostToDevice),
+                      "f20 qp_zero");
+                basalt::kernels::sample_tokens(d_l, T, nv, nullptr, 0, p, d_o, gs);
+                check(cudaStreamSynchronize(gs), "f20 mask zero sync");
+                check(cudaMemcpy(out.data(), d_o, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "f20 mask zero");
+                for (int v : out) if (!is_legal(v)) ++f20_bad;
+            }
+            cudaFree(d_mask); cudaFree(d_drafts); cudaFree(d_qids); cudaFree(d_qp);
+        }
+        cudaStreamDestroy(gs);
+        cudaFree(d_l); cudaFree(d_o); cudaFree(d_q); cudaFree(d_p0); cudaFree(d_p3);
+        std::printf("  %-34s %s (%d failures)\n", "2-launch unsorted top_k=0 + graph",
+                    f20_bad ? "*** WRONG ***" : "matches", f20_bad);
+        bad += f20_bad;
     }
 }
 
